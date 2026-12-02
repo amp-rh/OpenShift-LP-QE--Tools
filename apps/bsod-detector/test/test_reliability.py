@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import __future__
+import ast
 import base64
 import contextlib
 import hashlib
@@ -253,6 +254,26 @@ class RawStdout(str):
     '''A FakeOC reply printed verbatim with exit status 0, e.g. non-JSON.'''
 
 
+def SplitOC(argv):
+    '''
+    Split an `oc` argv into (verb, Namespace, operands), dropping the `-n`,
+    `-A` and `--request-timeout` flags that precede `--`.
+    '''
+    (verb, ns, operands) = ('', '', [])
+    remaining = argv[1:]
+    while remaining:
+        (token, remaining) = (remaining[0], remaining[1:])
+        if (token == '--'):
+            operands += [token, *remaining]
+            break
+        if (token == '-n'):
+            (ns, remaining) = (remaining[0], remaining[1:])
+        elif not (token.startswith('--request-timeout=') or (token == '-A')):
+            if verb: operands.append(token)
+            else: verb = token
+    return (verb, ns, operands)
+
+
 def FullWriteReply(arguments):
     '''Acknowledge a guest-file-write of its whole decoded chunk.'''
     return {'count': len(base64.b64decode(arguments['buf-b64'])), 'eof': False}
@@ -282,14 +303,14 @@ class FakeOC:
     def Run(self, argv, **kwargs):
         '''Record `argv` and answer it like `oc` would, from fixtures only.'''
         self.calls.append(list(argv))
-        ocArgs = argv[2:]  # Drop 'oc' and '--request-timeout=...'.
-        if (ocArgs[:2] == ['get', 'pod']):
+        (verb, _, operands) = SplitOC(argv)
+        if ((verb == 'get') and (operands[:1] == ['pod'])):
             podRefs = '\n'.join(f'pod/{podName}' for podName in self.pods)
             return subprocess.CompletedProcess(argv, 0, podRefs, '')
-        if (ocArgs[:2] == ['get', 'vmi']):
+        if ((verb == 'get') and (operands[:1] == ['vmi'])):
             vmiRows = '\n'.join(self.vmiRows)
             return subprocess.CompletedProcess(argv, 0, vmiRows, '')
-        qmpCommand = (json.loads(argv[-1]) if (ocArgs[0] == 'exec') else {})
+        qmpCommand = (json.loads(argv[-1]) if (verb == 'exec') else {})
         execute = qmpCommand.get('execute', '')
         if (execute not in self.replies):
             raise UnexpectedCall(f'unexpected oc call: {argv}')
@@ -307,15 +328,22 @@ class FakeOC:
         return subprocess.CompletedProcess(argv, 0, stdout, '')
 
     def Lookups(self):
-        '''Return the `oc get <kind>` pairs issued for target resolution.'''
-        return [call[2:4] for call in self.calls if (call[2] == 'get')]
+        '''Return [verb, Namespace, kind] per `oc get` target lookup.'''
+        return [
+            [verb, ns, operands[0]]
+            for (verb, ns, operands) in map(SplitOC, self.calls)
+            if (verb == 'get')
+        ]
 
     def AgentCalls(self):
         '''Return (namespace, pod, domain, execute) per agent command.'''
         return [
-            (call[4], call[5], call[-2], json.loads(call[-1])['execute'])
-            for call in self.calls
-            if (call[2] == 'exec')
+            (ns, operands[0], call[-2], json.loads(call[-1])['execute'])
+            for (call, (verb, ns, operands)) in zip(
+                self.calls,
+                map(SplitOC, self.calls),
+            )
+            if (verb == 'exec')
         ]
 
     def ExecuteNames(self):
@@ -325,7 +353,9 @@ class FakeOC:
     def Arguments(self, execute):
         '''Return the QMP `arguments` of every call to `execute`.'''
         qmpCommands = [
-            json.loads(call[-1]) for call in self.calls if (call[2] == 'exec')
+            json.loads(call[-1])
+            for call in self.calls
+            if (SplitOC(call)[0] == 'exec')
         ]
         return [
             qmpCommand.get('arguments')
@@ -501,8 +531,8 @@ class GuestAgentExitTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as raised:
                     self.module.ParsePSfileArgs(malformed)
                 self.assertEqual(str(raised.exception), (
-                    'psfile expects --companion <local> <guest-path> entries'
-                    ' followed by -- and PowerShell args'
+                    'The `psfile` expects --companion <local> <guest-path> '
+                    'entries followed by -- and PowerShell args.'
                 ))
 
     def test_Main_ExecCrashLaunchFailureIsNotReportedAsDisconnect(self):
@@ -627,6 +657,10 @@ class GuestAgentExitTests(unittest.TestCase):
             fakeOC.AgentCalls(),
             [('ns-a', 'pod-a', 'custom-domain', 'guest-ping')],
         )
+        self.assertEqual(fakeOC.calls[0][:-1], [
+            'oc', '-n', 'ns-a', '--request-timeout=10s', 'exec', 'pod-a', '--',
+            'virsh', 'qemu-agent-command', '--timeout', '10', 'custom-domain',
+        ])
 
     def test_ResolveTarget_ResolvesOncePerInstance(self):
         podA = 'virt-launcher-vm-a-abcde'
@@ -634,10 +668,10 @@ class GuestAgentExitTests(unittest.TestCase):
             pods=['virt-launcher-vm-a2-xyz', podA],
             replies={'guest-ping': [{}]},
         ))
-        guestAgent = self.module.GuestAgent(namespace='ns-a', vmName='vm-a')
+        guestAgent = self.module.GuestAgent(ns='ns-a', vmName='vm-a')
         guestAgent.SendCommand({'execute': 'guest-ping'})
         guestAgent.SendCommand({'execute': 'guest-ping'})
-        self.assertEqual(fakeOC.Lookups(), [['get', 'pod']])
+        self.assertEqual(fakeOC.Lookups(), [['get', 'ns-a', 'pod']])
         agentCall = ('ns-a', podA, 'ns-a_vm-a', 'guest-ping')
         self.assertEqual(fakeOC.AgentCalls(), [agentCall, agentCall])
 
@@ -648,8 +682,8 @@ class GuestAgentExitTests(unittest.TestCase):
             pods=[podA, podB],
             replies={'guest-ping': [{}]},
         ))
-        agentA = self.module.GuestAgent(namespace='ns-a', vmName='vm-a')
-        agentB = self.module.GuestAgent(namespace='ns-b', vmName='vm-b')
+        agentA = self.module.GuestAgent(ns='ns-a', vmName='vm-a')
+        agentB = self.module.GuestAgent(ns='ns-b', vmName='vm-b')
         self.assertEqual(agentA.ResolveTarget().podName, podA)
         self.assertEqual(agentB.ResolveTarget().podName, podB)
         self.assertEqual(
@@ -673,28 +707,28 @@ class GuestAgentExitTests(unittest.TestCase):
         fakeOC = self.UseOC(FakeOC(pods=[podV], vmiRows=['ns-v vm-v']))
         targetError = self.module.TargetError
         self.assertEqual(
-            self.Resolve(podName='pod-d', domainName='ns-d_vm-d'),
+            self.Resolve(podName='pod-d', domName='ns-d_vm-d'),
             ('ns-d', 'vm-d', 'pod-d', 'ns-d_vm-d'),
         )
         self.assertEqual(fakeOC.calls, [])
         with self.assertRaises(targetError) as raised:
             self.Resolve(vmName='vm-v')
         self.assertEqual(str(raised.exception), (
-            'namespace unknown; set BSOD_DET__NAMESPACE'
-            ' (or BSOD_DET__DOMAIN__NAME=<ns>_<vm>)'
+            'Namespace unknown; set BSOD_DET__NAMESPACE '
+            '(or BSOD_DET__DOMAIN__NAME=<ns>_<vm>).'
         ))
         self.assertEqual(fakeOC.calls, [])
         self.assertEqual(self.Resolve(), ('ns-v', 'vm-v', podV, 'ns-v_vm-v'))
         self.assertIn('-A', fakeOC.calls[0])
         fakeOC.calls.clear()
         self.assertEqual(
-            self.Resolve(namespace='ns-v'),
+            self.Resolve(ns='ns-v'),
             ('ns-v', 'vm-v', podV, 'ns-v_vm-v'),
         )
-        self.assertEqual(fakeOC.calls[0][2:6], ['get', 'vmi', '-n', 'ns-v'])
+        self.assertEqual(fakeOC.calls[0][2:6], ['get', '-n', 'ns-v', 'vmi'])
         # A domain name without '_' is used as is and names neither part.
         self.assertEqual(
-            self.Resolve(domainName='custom-domain'),
+            self.Resolve(domName='custom-domain'),
             ('ns-v', 'vm-v', podV, 'custom-domain'),
         )
         fakeOC.vmiRows = ['ns-v vm-v', 'ns-w vm-w']
@@ -704,9 +738,12 @@ class GuestAgentExitTests(unittest.TestCase):
             'multiple VMs found -- set BSOD_DET__VM__NAME'
             ' (and BSOD_DET__NAMESPACE):\n  ns-v vm-v\n  ns-w vm-w'
         ))
-        noPod = "no running virt-launcher pod for VM 'vm-z' in ns 'ns-v'"
-        with self.assertRaisesRegex(targetError, noPod):
-            self.Resolve(namespace='ns-v', vmName='vm-z')
+        with self.assertRaises(targetError) as raised:
+            self.Resolve(ns='ns-v', vmName='vm-z')
+        self.assertEqual(
+            str(raised.exception),
+            'No running virt-launcher pod for VM `vm-z` in ns `ns-v`.',
+        )
 
     def test_GuestExec_StatusErrorsRetryUntilTheLastTenSeconds(self):
         guestAgent = self.module.GuestAgent()
@@ -786,7 +823,7 @@ class GuestAgentExitTests(unittest.TestCase):
         openMock.assert_called_once_with('payload.bin', 'rb')
         self.assertEqual(
             stderr.getvalue(),
-            f'wrote 65792 bytes -> {guestPath} (0MB)\n',
+            f'Wrote 65792 bytes -> {guestPath} (0 MB)\n',
         )
         self.assertEqual(fakeOC.ExecuteNames(), [
             'guest-file-open',
@@ -845,8 +882,8 @@ class GuestAgentExitTests(unittest.TestCase):
             uploaded = guestAgent.GuestPut('big.bin', r'C:\Temp\big.bin')
         self.assertEqual(uploaded, fileSize)
         self.assertEqual(stderr.getvalue(), (
-            '  uploaded 50MB...\n'
-            'wrote 52428801 bytes -> C:\\Temp\\big.bin (50MB)\n'
+            '  Uploaded 50 MB...\n'
+            'Wrote 52428801 bytes -> C:\\Temp\\big.bin (50 MB)\n'
         ))
         # One open, 801 writes (800 full chunks and one byte), one close.
         self.assertEqual(sendCommand.call_count, 803)
@@ -878,6 +915,39 @@ class GuestAgentExitTests(unittest.TestCase):
             ]),
         ])
         self.assertIn(f'uploaded 3 bytes -> {scriptGuest}', stderr)
+
+    def test_GuestAgentScript_ClassAnnotationsLoadOnPython39(self):
+        '''
+        Without postponed annotations, Python 3.9-3.13 evaluate a method's
+        annotations before its class name exists.
+        '''
+        tree = ast.parse((HOST / 'guest-agent.py').read_text())
+        postponed = any(
+            (
+                isinstance(node, ast.ImportFrom) and
+                (node.module == '__future__') and
+                ('annotations' in {alias.name for alias in node.names})
+            )
+            for node in tree.body
+        )
+        for classNode in tree.body:
+            if not isinstance(classNode, ast.ClassDef): continue
+            for method in classNode.body:
+                if not isinstance(method, ast.FunctionDef): continue
+                arguments = method.args
+                annotations = [method.returns] + [
+                    argument.annotation
+                    for argument in (arguments.args + arguments.kwonlyargs)
+                ]
+                names = {
+                    node.id
+                    for annotation in annotations if annotation
+                    for node in ast.walk(annotation)
+                    if isinstance(node, ast.Name)
+                }
+                loadable = (postponed or (classNode.name not in names))
+                with self.subTest(method=f'{classNode.name}.{method.name}'):
+                    self.assertTrue(loadable)
 
     def test_GuestAgentScript_HoldsNoMutableStateAndHintsEvaluate(self):
         # Unpatched copy: setUp() swaps this test's `subprocess` and `time`.

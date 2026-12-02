@@ -427,11 +427,21 @@ MakeGuestAgentOCMock() {
   cat > "${BATS_TMPDIR}/mockbin/oc" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${OC_LOG}"
-[[ "${1:-}" == --request-timeout=* ]] && shift
+# Drop the -n, -A and --request-timeout flags before `--`; keep the rest.
+typeset -a ocArgs=()
+while (($#)); do
+  case "$1" in
+    --) ocArgs+=("$@"); break ;;
+    --request-timeout=*|-A) shift ;;
+    -n) shift 2 ;;
+    *) ocArgs+=("$1"); shift ;;
+  esac
+done
+set -- "${ocArgs[@]}"
 case "$1 $2" in
   'get pod') printf 'pod/virt-launcher-fixture-vm2-zzzzz\npod/virt-launcher-fixture-vm-abcde\n' ;;
   'get vmi') printf '%s' "${VMI_ROWS:-}" ;;
-  'exec -n')
+  'exec '*)
     case "$(jq -r .execute <<<"${!#}")" in
       guest-ping) echo '{"return":{}}' ;;
       guest-exec)
@@ -481,7 +491,8 @@ RunGuestAgent() {
   RunGuestAgent put local-only
   [ "${status}" -eq 2 ]; [ "${output}" = 'put requires a local path and a guest path' ]
   RunGuestAgent psfile fixture.ps1 --companion local.json
-  [ "${status}" -eq 2 ]; [[ "${output}" == 'psfile expects --companion'* ]]
+  [ "${status}" -eq 2 ]
+  [[ "${output}" == 'The `psfile` expects --companion'* ]]
   [ ! -e "${OC_LOG}" ]
 }
 
@@ -490,7 +501,10 @@ RunGuestAgent() {
   EXIT_CODE=7 RunGuestAgent exec powershell.exe -NoProfile -Command fixture
   [ "${status}" -eq 7 ]; [ "${output}" = 'fixture out' ]
   [ "$(grep -c -- '-o name$' "${OC_LOG}")" -eq 1 ]
-  [ "$(grep -c -- ' exec -n fixture-ns virt-launcher-fixture-vm-abcde -- virsh qemu-agent-command --timeout 300 fixture-ns_fixture-vm ' "${OC_LOG}")" -eq 2 ]
+  typeset execCall='-n fixture-ns --request-timeout=300s exec'
+  execCall+=' virt-launcher-fixture-vm-abcde -- virsh qemu-agent-command'
+  execCall+=' --timeout 300 fixture-ns_fixture-vm '
+  [ "$(grep -c -F -- "${execCall}" "${OC_LOG}")" -eq 2 ]
 }
 
 @test 'guest-agent exec-crash launch failure exits 1 without a disconnect report or status poll' {
@@ -528,7 +542,7 @@ RunGuestAgent() {
   [ "${status}" -eq 1 ]; [[ "${output}" == 'guest-agent: no VirtualMachineInstance found'* ]]
   VMI_ROWS=$'ns-a vm-a\nns-b vm-b' RunGuestAgent ping
   [ "${status}" -eq 1 ]; [[ "${output}" == *'multiple VMs found'* ]]
-  [ "$(grep -c ' get vmi -A ' "${OC_LOG}")" -eq 2 ]
+  [ "$(grep -c ' get -A vmi ' "${OC_LOG}")" -eq 2 ]
   [ "$(grep -c ' exec ' "${OC_LOG}" || true)" -eq 0 ]
 }
 
@@ -557,6 +571,27 @@ RunGuestAgent() {
   RunGuestAgent put "${BATS_TMPDIR}/missing.bin" 'C:\Temp\missing.bin'
   [ "${status}" -eq 1 ]; [[ "${output}" == *FileNotFoundError* ]]
   [ ! -e "${OC_LOG}" ]
+}
+
+@test 'guest-agent runs directly through its shebang without calling oc' {
+  MakeGuestAgentOCMock
+  run env -i PATH="${BATS_TMPDIR}/mockbin:${PATH}" OC_LOG="${OC_LOG}" \
+    "${hostDir}/guest-agent.py"
+  [ "${status}" -eq 2 ]; [[ "${output}" == *'guest-agent.py ping'* ]]
+  [ ! -e "${OC_LOG}" ]
+}
+
+@test 'tracked callers provide the target variables guest-agent reads' {
+  typeset name='' caller=''
+  typeset trigger="${REPO_ROOT}/src/scripts/crash-injector"
+  trigger+='/trigger-bsod-intentional.sh'
+  for name in NAMESPACE VM__NAME POD__NAME DOMAIN__NAME; do
+    grep -qF "environ.get('BSOD_DET__${name}', '')" "${hostDir}/guest-agent.py"
+    for caller in preflight-rhov.sh watch-crash.sh; do
+      grep -qE "^export .*BSOD_DET__${name}=" "${hostDir}/${caller}"
+    done
+    grep -qF "BSOD_DET__${name}" "${trigger}"
+  done
 }
 
 @test 'tracked guest-agent callers use only supported subcommands' {
