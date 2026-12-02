@@ -444,7 +444,9 @@ case "$1 $2" in
           *) printf '{"return":{"exited":true,"exitcode":%s,"out-data":"Zml4dHVyZSBvdXQ="}}\n' "${EXIT_CODE:-0}" ;;
         esac ;;
       guest-file-open) echo '{"return":1000}' ;;
-      guest-file-write) echo '{"return":{"count":1,"eof":false}}' ;;
+      guest-file-write)
+        printf '{"return":{"count":%d,"eof":false}}\n' \
+          "$(jq -r '.arguments."buf-b64"' <<<"${!#}" | base64 -d | wc -c)" ;;
       guest-file-close) echo '{"return":{}}' ;;
       *) exit 93 ;;
     esac ;;
