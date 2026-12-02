@@ -714,7 +714,7 @@ Lifecycle tests mock virtctl and oc; they do not prove scheduling, KVM availabil
 
 ```bash
 export BSOD_DET__VM__NAME=<your-vm-name>
-export BSOD_DET__NAMESPACE=<your-namespace>
+export BSOD_DET__NS=<your-namespace>
 export BSOD_DET__CONFIRM_TARGET=<your-vm-name>
 export BSOD_DET__RECOVERY__IMAGE="quay.io/konveyor/oadp-vmfr-access:latest@sha256:<digest>"
 
@@ -869,7 +869,7 @@ apps/bsod-detector/
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `BSOD_DET__VM__NAME` | **Yes** | — | Target VM name — no default |
-| `BSOD_DET__NAMESPACE` | **Yes** | — | Kubernetes namespace — no default |
+| `BSOD_DET__NS` | **Yes** | — | Kubernetes namespace — no default |
 | `BSOD_DET__CONFIRM_TARGET` | **Yes** | — | Must equal `BSOD_DET__VM__NAME` — authorization guard against wrong-VM crashes |
 | `BSOD_DET__EVIDENCE__DIR` | No | `/mnt/persistent-bsod-evidence` | Evidence storage root |
 | `BSOD_DET__SNAPSHOT__CLASS` | No | — | Storage snapshot class |

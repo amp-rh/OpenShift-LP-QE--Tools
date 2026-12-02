@@ -13,7 +13,7 @@ Designed for **deliberate, controlled crash testing** — not production use.
 **Usage**:
 ```bash
 BSOD_DET__VM__NAME="win2022-vm-hjoshi1" \
-BSOD_DET__NAMESPACE="windows-bsod" \
+BSOD_DET__NS="windows-bsod" \
 BSOD_DET__CONFIRM_TARGET="win2022-vm-hjoshi1" \
   ./trigger-bsod-intentional.sh 0x01
 ```
@@ -31,7 +31,7 @@ BSOD_DET__CONFIRM_TARGET="win2022-vm-hjoshi1" \
 | Variable | Required | Purpose |
 |---|---|---|
 | `BSOD_DET__VM__NAME` | **Yes — no default** | Target Windows VM name |
-| `BSOD_DET__NAMESPACE` | **Yes — no default** | Kubernetes namespace |
+| `BSOD_DET__NS` | **Yes — no default** | Kubernetes namespace |
 | `BSOD_DET__CONFIRM_TARGET` | **Yes — no default** | **Authorization token.** Must equal `BSOD_DET__VM__NAME` to prevent accidental BSOD injection on wrong VM. Prevents typos/mistakes. |
 | `BSOD_DET__EVIDENCE__DIR` | No | Evidence root (default: `/mnt/persistent-bsod-evidence`) |
 | `BSOD_DET__SNAPSHOT__CLASS` | No | Storage snapshot class |
@@ -42,7 +42,7 @@ BSOD_DET__CONFIRM_TARGET="win2022-vm-hjoshi1" \
 
 **Execution Flow**:
 ```
-1. Validate BSOD_DET__VM__NAME and BSOD_DET__NAMESPACE are set (no defaults)
+1. Validate BSOD_DET__VM__NAME and BSOD_DET__NS are set (no defaults)
 2. Create run directory: /mnt/persistent-bsod-evidence/{TIMESTAMP}-intentional-{PID}-{RANDOM}/
 3. Run preflight-rhov.sh
    ├─ QGA ping (5 retries)

@@ -423,7 +423,7 @@ RunWatcher() {
 # bridge--host-guest.py CLI: only an inert, logging `oc` stand-in is reachable; no cluster, guest or crash action runs.
 MakeGuestAgentOCMock() {
   typeset -g OC_LOG="${BATS_TMPDIR}/oc.log"
-  typeset -ga guestAgentEnvArr=(BSOD_DET__NAMESPACE=fixture-ns BSOD_DET__VM__NAME=fixture-vm)
+  typeset -ga guestAgentEnvArr=(BSOD_DET__NS=fixture-ns BSOD_DET__VM__NAME=fixture-vm)
   cat > "${BATS_TMPDIR}/mockbin/oc" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${OC_LOG}"
@@ -546,7 +546,7 @@ RunGuestAgent() {
   [ "${status}" -eq 1 ]; [[ "${output}" == *'multiple VMs found'* ]]
   typeset vmiQuery='^--request-timeout=20s get vmi'
   [ "$(grep -c "${vmiQuery} -A -o " "${OC_LOG}")" -eq 2 ]
-  guestAgentEnvArr=(BSOD_DET__NAMESPACE=fixture-ns)
+  guestAgentEnvArr=(BSOD_DET__NS=fixture-ns)
   VMI_ROWS=$'fixture-ns vm-a\nfixture-ns vm-b' RunGuestAgent ping
   [ "${status}" -eq 1 ]; [[ "${output}" == *'multiple VMs found'* ]]
   [ "$(grep -c "${vmiQuery} -n fixture-ns -o " "${OC_LOG}")" -eq 1 ]
@@ -592,13 +592,16 @@ RunGuestAgent() {
   typeset name='' caller=''
   typeset trigger="${REPO_ROOT}/src/scripts/crash-injector"
   trigger+='/trigger-bsod-intentional.sh'
-  for name in NAMESPACE VM__NAME POD__NAME DOMAIN__NAME; do
+  for name in NS VM__NAME POD__NAME DOM__NAME; do
     grep -qF "environ.get('BSOD_DET__${name}', '')" "${hostDir}/bridge--host-guest.py"
     for caller in preflight-rhov.sh watch-crash.sh; do
       grep -qE "^export .*BSOD_DET__${name}=" "${hostDir}/${caller}"
     done
     grep -qF "BSOD_DET__${name}" "${trigger}"
   done
+  # The pre-rename target names have no remaining reader, writer or doc mention in src/ text files or the README.
+  run grep -rIlE 'BSOD_DET__(NAMESPACE|DOMAIN__NAME)\b' "${REPO_ROOT}/src" "${REPO_ROOT}/README.md"
+  [ "${status}" -eq 1 ]
 }
 
 @test 'tracked bridge--host-guest callers use only supported subcommands' {

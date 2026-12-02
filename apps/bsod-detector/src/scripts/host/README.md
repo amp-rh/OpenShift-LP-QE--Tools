@@ -33,7 +33,7 @@ These scripts manage the full BSOD detection and artifact extraction pipeline or
 **Authorization guards (before any action)**
 - Crash type argument `$1` must be supplied — no silent default (destructive operation)
 - Crash type must be one of `0x01..0x09` (NotMyFault supported codes)
-- `BSOD_DET__VM__NAME` and `BSOD_DET__NAMESPACE` must be explicitly set
+- `BSOD_DET__VM__NAME` and `BSOD_DET__NS` must be explicitly set
 - `BSOD_DET__CONFIRM_TARGET` must equal `BSOD_DET__VM__NAME` — prevents accidental wrong-VM runs
 - Evidence root must be non-empty
 - Timeouts must be positive integers
@@ -48,7 +48,7 @@ These scripts manage the full BSOD detection and artifact extraction pipeline or
 
 **Phase 1 — Preflight** (`preflight-rhov.sh`)
 - Runs all 10 preflight checks (see preflight-rhov.sh section)
-- Exports `BSOD_DET__POD__NAME` and `BSOD_DET__DOMAIN__NAME` from metadata
+- Exports `BSOD_DET__POD__NAME` and `BSOD_DET__DOM__NAME` from metadata
 
 **Phase 2 — Guest cleanup**
 - Removes `C:\Windows\MEMORY.DMP` and `C:\Windows\Minidump\*.dmp` via `bridge--host-guest.py`
@@ -77,7 +77,7 @@ These scripts manage the full BSOD detection and artifact extraction pipeline or
 | Variable | Required | Purpose |
 |---|---|---|
 | `BSOD_DET__VM__NAME` | **Yes** | Target VM — no default |
-| `BSOD_DET__NAMESPACE` | **Yes** | Namespace — no default |
+| `BSOD_DET__NS` | **Yes** | Namespace — no default |
 | `BSOD_DET__CONFIRM_TARGET` | **Yes** | Must equal VM name to authorize crash |
 | `BSOD_DET__EVIDENCE__DIR` | No | Evidence root (default: `/mnt/persistent-bsod-evidence`) |
 | `BSOD_DET__SNAPSHOT__CLASS` | No | Storage snapshot class |
@@ -89,7 +89,7 @@ These scripts manage the full BSOD detection and artifact extraction pipeline or
 **Example**:
 ```bash
 BSOD_DET__VM__NAME="win2022-vm-hjoshi1" \
-BSOD_DET__NAMESPACE="windows-bsod" \
+BSOD_DET__NS="windows-bsod" \
 BSOD_DET__CONFIRM_TARGET="win2022-vm-hjoshi1" \
   ../crash-injector/trigger-bsod-intentional.sh 0x01
 ```
@@ -323,9 +323,9 @@ bridge--host-guest.py <cmd>
 | Variable | Purpose |
 |---|---|
 | `BSOD_DET__VM__NAME` | Target VM name |
-| `BSOD_DET__NAMESPACE` | Kubernetes namespace |
+| `BSOD_DET__NS` | Kubernetes namespace |
 | `BSOD_DET__POD__NAME` | Virt-launcher pod (auto-resolved if unset) |
-| `BSOD_DET__DOMAIN__NAME` | Libvirt domain name (auto-derived as `<ns>_<vm>`) |
+| `BSOD_DET__DOM__NAME` | Libvirt domain name (auto-derived as `<ns>_<vm>`) |
 
 **Subcommands**:
 - `ping` — QGA liveness check
@@ -626,9 +626,9 @@ Output, when its stage succeeds: `guest-fs--crash-info--<partition>.tgz`. It may
 #### Environment Variables
 
 - `BSOD_DET__VM__NAME`: Target VM name
-- `BSOD_DET__NAMESPACE`: Kubernetes namespace
+- `BSOD_DET__NS`: Kubernetes namespace
 - `BSOD_DET__POD__NAME`: Virt-launcher pod (auto-resolved)
-- `BSOD_DET__DOMAIN__NAME`: Libvirt domain (derived as `<ns>_<vm>` if unset)
+- `BSOD_DET__DOM__NAME`: Libvirt domain (derived as `<ns>_<vm>` if unset)
 
 #### Communication Path
 

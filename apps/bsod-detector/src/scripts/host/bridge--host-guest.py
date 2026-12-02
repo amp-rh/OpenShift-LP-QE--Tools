@@ -24,8 +24,7 @@ USAGE
         Upload a PowerShell script to C:\\Windows\\Temp and run it.
 
 TARGET
-    BSOD_DET__NAMESPACE, BSOD_DET__VM__NAME, BSOD_DET__POD__NAME,
-    BSOD_DET__DOMAIN__NAME
+    BSOD_DET__NS, BSOD_DET__VM__NAME, BSOD_DET__POD__NAME, BSOD_DET__DOM__NAME
         Explicit values win. A missing Namespace or VM is taken from a
         '<ns>_<vm>' domain name; a still-missing VM is discovered only if
         exactly one VirtualMachineInstance exists (in the Namespace, if
@@ -45,12 +44,12 @@ EXIT STATUS
     2 usage or unknown command, 124 not exited in time, 125 no exit code.
 '''
 import base64
+from collections.abc import Mapping
 import json
 import os
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
 from typing import Any, NamedTuple, Optional
 
 
@@ -153,10 +152,10 @@ class GuestAgent:
     def FromEnvironment(cls, environ: Mapping[str, str]) -> 'GuestAgent':
         '''Create a client from the BSOD_DET__* target variables.'''
         return cls(
-            ns=environ.get('BSOD_DET__NAMESPACE', ''),
+            ns=environ.get('BSOD_DET__NS', ''),
             vmName=environ.get('BSOD_DET__VM__NAME', ''),
             podName=environ.get('BSOD_DET__POD__NAME', ''),
-            domName=environ.get('BSOD_DET__DOMAIN__NAME', ''),
+            domName=environ.get('BSOD_DET__DOM__NAME', ''),
         )
 
     def ResolveTarget(self) -> GuestTarget:
@@ -190,21 +189,21 @@ class GuestAgent:
             if not vmiRows:
                 raise TargetError(
                     'no VirtualMachineInstance found; set BSOD_DET__VM__NAME '
-                    '(and BSOD_DET__NAMESPACE)'
+                    '(and BSOD_DET__NS)'
                 )
             if (len(vmiRows) > 1):
                 vmiList = '\n  '.join(vmiRows)
                 raise TargetError(
                     'multiple VMs found -- set BSOD_DET__VM__NAME '
-                    f'(and BSOD_DET__NAMESPACE):\n  {vmiList}'
+                    f'(and BSOD_DET__NS):\n  {vmiList}'
                 )
             # A known Namespace scopes the query, so the row repeats it.
             (ns, vmName) = vmiRows[0].split()[:2]
 
         if not ns:
             raise TargetError(
-                'Namespace unknown; set BSOD_DET__NAMESPACE '
-                '(or BSOD_DET__DOMAIN__NAME=<ns>_<vm>).'
+                'Namespace unknown; set BSOD_DET__NS '
+                '(or BSOD_DET__DOM__NAME=<ns>_<vm>).'
             )
 
         podName = (self.podName or FindLauncherPod(ns, vmName))

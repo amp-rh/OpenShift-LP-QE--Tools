@@ -393,7 +393,7 @@ def B64(text):
 
 
 explicitTarget = types.MappingProxyType({
-    'BSOD_DET__NAMESPACE': 'ns-a',
+    'BSOD_DET__NS': 'ns-a',
     'BSOD_DET__VM__NAME': 'vm-a',
     'BSOD_DET__POD__NAME': 'pod-a',
 })
@@ -577,7 +577,7 @@ class GuestAgentExitTests(unittest.TestCase):
         outcome = self.RunMain('exec-crash', inertExe)
         self.assertEqual(outcome, (1, '', (
             'bridge--host-guest: no VirtualMachineInstance found;'
-            ' set BSOD_DET__VM__NAME (and BSOD_DET__NAMESPACE)\n'
+            ' set BSOD_DET__VM__NAME (and BSOD_DET__NS)\n'
         )))
         self.assertEqual(fakeOC.AgentCalls(), [])
 
@@ -656,7 +656,7 @@ class GuestAgentExitTests(unittest.TestCase):
 
     def test_ResolveTarget_ExplicitTargetNeedsNoLookups(self):
         fakeOC = self.UseOC(FakeOC(replies={'guest-ping': [{}]}))
-        environ = dict(explicitTarget, BSOD_DET__DOMAIN__NAME='custom-domain')
+        environ = dict(explicitTarget, BSOD_DET__DOM__NAME='custom-domain')
         (status, stdout, _) = self.RunMain('ping', environ=environ)
         self.assertEqual((status, stdout), (0, '{}\n'))
         self.assertEqual(fakeOC.Lookups(), [])
@@ -706,7 +706,7 @@ class GuestAgentExitTests(unittest.TestCase):
         )
         for (namespace, vmName) in (('ns-a', 'vm-a'), ('ns-b', 'vm-b')):
             environ = {
-                'BSOD_DET__NAMESPACE': namespace,
+                'BSOD_DET__NS': namespace,
                 'BSOD_DET__VM__NAME': vmName,
             }
             (status, stdout, _) = self.RunMain('ping', environ=environ)
@@ -728,8 +728,8 @@ class GuestAgentExitTests(unittest.TestCase):
         with self.assertRaises(targetError) as raised:
             self.Resolve(vmName='vm-v')
         self.assertEqual(str(raised.exception), (
-            'Namespace unknown; set BSOD_DET__NAMESPACE '
-            '(or BSOD_DET__DOMAIN__NAME=<ns>_<vm>).'
+            'Namespace unknown; set BSOD_DET__NS '
+            '(or BSOD_DET__DOM__NAME=<ns>_<vm>).'
         ))
         self.assertEqual(fakeOC.calls, [])
         self.assertEqual(self.Resolve(), ('ns-v', 'vm-v', podV, 'ns-v_vm-v'))
@@ -750,7 +750,7 @@ class GuestAgentExitTests(unittest.TestCase):
             self.Resolve()
         self.assertEqual(str(raised.exception), (
             'multiple VMs found -- set BSOD_DET__VM__NAME'
-            ' (and BSOD_DET__NAMESPACE):\n  ns-v vm-v\n  ns-w vm-w'
+            ' (and BSOD_DET__NS):\n  ns-v vm-v\n  ns-w vm-w'
         ))
         with self.assertRaises(targetError) as raised:
             self.Resolve(ns='ns-v', vmName='vm-z')

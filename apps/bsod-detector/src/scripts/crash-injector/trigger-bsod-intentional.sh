@@ -5,7 +5,7 @@ set -euxo pipefail; shopt -s inherit_errexit
 umask 077
 
 # Parse input: crash type (0x01-0x09 from NotMyFault) — required, no default
-typeset crashType="${1:-}"; typeset vm="${BSOD_DET__VM__NAME:-}"; typeset ns="${BSOD_DET__NAMESPACE:-}"
+typeset crashType="${1:-}"; typeset vm="${BSOD_DET__VM__NAME:-}"; typeset ns="${BSOD_DET__NS:-}"
 # Storage configuration: evidence root (mounted PVC), volume kind, and storage identity
 typeset evidenceRoot="${BSOD_DET__EVIDENCE__DIR:-/mnt/persistent-bsod-evidence}"; typeset evidenceKind="${BSOD_EVIDENCE_VOLUME_KIND:-pvc}"
 typeset evidenceId="${BSOD_DET__EVIDENCE__STORAGE_ID:-shared-bsod-evidence}"; typeset memoryPvc="${BSOD_DET__MEMORY__DUMP_PVC:-${BSOD_DET__VM__NAME}-memdump}"
@@ -51,7 +51,7 @@ case "${crashType}" in 0x01|0x02|0x03|0x04|0x05|0x06|0x07|0x08|0x09) ;; *) Die "
 # Finding 1: target location is not authorization — require an explicit confirmation token
 # BSOD_DET__CONFIRM_TARGET must equal BSOD_DET__VM__NAME to prove the operator intends
 # to crash this specific VM (guards against env-var typos or accidental wrong-target runs)
-[[ -n "${vm}" && -n "${ns}" ]] || Die 'BSOD_DET__VM__NAME and BSOD_DET__NAMESPACE must explicitly identify the disposable RHOV test VM'
+[[ -n "${vm}" && -n "${ns}" ]] || Die 'BSOD_DET__VM__NAME and BSOD_DET__NS must explicitly identify the disposable RHOV test VM'
 [[ "${BSOD_DET__CONFIRM_TARGET:-}" == "${vm}" ]] || \
   Die "BSOD_DET__CONFIRM_TARGET must be set to '${vm}' to authorize crashing this VM (got: '${BSOD_DET__CONFIRM_TARGET:-<unset>}')"
 [[ -n "${evidenceRoot}" ]] || Die 'EVIDENCE_DIR must identify the validated persistent mount'
@@ -82,7 +82,7 @@ timeout --signal=TERM --kill-after=5 1800 "${hostDir}/preflight-rhov.sh" --ns "$
   --snap-class "${snapClass}" --recovery-image "${recoveryImage}" --memory-dump-pvc "${memoryPvc}" --require-trigger
 # Extract launcher pod name and domain from preflight metadata for guest agent access
 BSOD_DET__POD__NAME="$(jq -er .launcherPod "${metadataFile}")"; export BSOD_DET__POD__NAME
-BSOD_DET__DOMAIN__NAME="$(jq -er .domain "${metadataFile}")"; export BSOD_DET__DOMAIN__NAME
+BSOD_DET__DOM__NAME="$(jq -er .domain "${metadataFile}")"; export BSOD_DET__DOM__NAME
 
 # Phase 2b: Patch domain crash behavior so QEMU preserves the domain after BSOD (non-fatal).
 # Adds pvpanic device live (virtio panic port) so Win11 signals crash via pvpanic instead of

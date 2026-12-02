@@ -244,7 +244,7 @@ done
 [[ "${probePhase}" == Succeeded ]] || Die 'recovery-image capability probe timed out'
 Cleanup
 
-export BSOD_DET__NAMESPACE="${ns}" BSOD_DET__VM__NAME="${vm}" BSOD_DET__POD__NAME="${pod}" BSOD_DET__DOMAIN__NAME="${dom}"
+export BSOD_DET__NS="${ns}" BSOD_DET__VM__NAME="${vm}" BSOD_DET__POD__NAME="${pod}" BSOD_DET__DOM__NAME="${dom}"
 
 # Bootstrap QGA if the service is installed but not responding.
 # Uploads and installs qemu-ga-x86_64.msi via virsh qemu-agent-command (no SSH required).
