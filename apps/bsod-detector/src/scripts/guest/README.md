@@ -10,7 +10,7 @@ These scripts configure Windows crash dump settings and prepare the golden image
 
 **Purpose**: Apply and verify Windows crash dump registry settings before BSOD injection.
 
-**Called by**: `preflight-rhov.sh` via `guest-agent.py psfile`
+**Called by**: `preflight-rhov.sh` via `bridge--host-guest.py psfile`
 
 **What it configures** (reads from `crash-control.json`):
 
@@ -100,9 +100,9 @@ $wc.DownloadFile("https://...", "C:\Temp\virtio-win.iso")
 ## Guest-Agent Communication
 
 ```
-host: guest-agent.py psfile configure-dumps.ps1 --companion crash-control.json C:\Windows\Temp\crash-control.json -- -DataFile C:\Windows\Temp\crash-control.json
+host: bridge--host-guest.py psfile configure-dumps.ps1 --companion crash-control.json C:\Windows\Temp\crash-control.json -- -DataFile C:\Windows\Temp\crash-control.json
   ↓
-oc exec virt-launcher-<vm>-<hash>
+oc exec virt-launcher-<vm>-<hash> -c compute
   ↓
 virsh qemu-agent-command <ns>_<vm> '<QMP JSON>'
   ↓
@@ -144,5 +144,5 @@ Scripts run as `NT AUTHORITY\SYSTEM` — full Windows privilege, no interactive 
 ## Related
 
 - `crash-control.json` — Recommended values database (`src/data/`)
-- `guest-agent.py` — Execution tunnel (`src/scripts/host/`)
+- `bridge--host-guest.py` — Execution tunnel (`src/scripts/host/`)
 - `preflight-rhov.sh` — Calls configure-dumps.ps1 and validates output (`src/scripts/host/`)

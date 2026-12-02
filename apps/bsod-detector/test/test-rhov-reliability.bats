@@ -420,20 +420,21 @@ RunWatcher() {
   grep -q 'exec-crash' "$REPO_ROOT/src/scripts/crash-injector/trigger-bsod-intentional.sh"
 }
 
-# guest-agent.py CLI: only an inert, logging `oc` stand-in is reachable; no cluster, guest or crash action runs.
+# bridge--host-guest.py CLI: only an inert, logging `oc` stand-in is reachable; no cluster, guest or crash action runs.
 MakeGuestAgentOCMock() {
   typeset -g OC_LOG="${BATS_TMPDIR}/oc.log"
   typeset -ga guestAgentEnvArr=(BSOD_DET__NAMESPACE=fixture-ns BSOD_DET__VM__NAME=fixture-vm)
   cat > "${BATS_TMPDIR}/mockbin/oc" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${OC_LOG}"
-# Drop the -n, -A and --request-timeout flags before `--`; keep the rest.
-typeset -a ocArgs=()
+# Drop the -n, -c, -A and --request-timeout flags before `--`; keep the rest.
+typeset -a ocArgs=(); typeset ctr=''
 while (($#)); do
   case "$1" in
     --) ocArgs+=("$@"); break ;;
     --request-timeout=*|-A) shift ;;
     -n) shift 2 ;;
+    -c) ctr="$2"; shift 2 ;;
     *) ocArgs+=("$1"); shift ;;
   esac
 done
@@ -442,6 +443,7 @@ case "$1 $2" in
   'get pod') printf 'pod/virt-launcher-fixture-vm2-zzzzz\npod/virt-launcher-fixture-vm-abcde\n' ;;
   'get vmi') printf '%s' "${VMI_ROWS:-}" ;;
   'exec '*)
+    [[ "${ctr}" == compute ]] || { echo "agent command outside compute: $*" >&2; exit 94; }
     case "$(jq -r .execute <<<"${!#}")" in
       guest-ping) echo '{"return":{}}' ;;
       guest-exec)
@@ -468,18 +470,18 @@ EOF
 
 RunGuestAgent() {
   # Never fall through to a real `oc` on PATH.
-  [[ -x "${BATS_TMPDIR}/mockbin/oc" ]] || { echo 'guest-agent oc mock missing; refusing to run' >&2; return 1; }
+  [[ -x "${BATS_TMPDIR}/mockbin/oc" ]] || { echo 'bridge--host-guest oc mock missing; refusing to run' >&2; return 1; }
   # `env -i`: only these variables reach the helper, so no ambient cluster configuration or BSOD_DET__* target leaks in.
   run env -i PATH="${BATS_TMPDIR}/mockbin:${PATH}" HOME="${BATS_TMPDIR}" OC_LOG="${OC_LOG}" VMI_ROWS="${VMI_ROWS:-}" \
     LAUNCH_FAIL="${LAUNCH_FAIL:-0}" STATUS_REPLY="${STATUS_REPLY:-exited}" EXIT_CODE="${EXIT_CODE:-0}" \
-    "${guestAgentEnvArr[@]}" "${REAL_PYTHON}" "${hostDir}/guest-agent.py" "$@"
+    "${guestAgentEnvArr[@]}" "${REAL_PYTHON}" "${hostDir}/bridge--host-guest.py" "$@"
 }
 
-@test 'guest-agent usage errors, removed and unknown commands exit 2 without calling oc' {
+@test 'bridge--host-guest usage errors, removed and unknown commands exit 2 without calling oc' {
   MakeGuestAgentOCMock
   RunGuestAgent
   [ "${status}" -eq 2 ]
-  [[ "${output}" == *'guest-agent.py exec-crash <program>'* && "${output}" == *'guest-agent.py psfile <local.ps1>'* ]]
+  [[ "${output}" == *'bridge--host-guest.py exec-crash <program>'* && "${output}" == *'bridge--host-guest.py psfile <local.ps1>'* ]]
   for subCmd in get exec-nowait bogus; do
     RunGuestAgent "${subCmd}" fixture-a fixture-b
     [ "${status}" -eq 2 ]; [ "${output}" = "unknown cmd ${subCmd}" ]
@@ -496,18 +498,18 @@ RunGuestAgent() {
   [ ! -e "${OC_LOG}" ]
 }
 
-@test 'guest-agent exec relays guest output and exit status and resolves the target once' {
+@test 'bridge--host-guest exec relays guest output and exit status and resolves the target once' {
   MakeGuestAgentOCMock
   EXIT_CODE=7 RunGuestAgent exec powershell.exe -NoProfile -Command fixture
   [ "${status}" -eq 7 ]; [ "${output}" = 'fixture out' ]
   [ "$(grep -c -- '-o name$' "${OC_LOG}")" -eq 1 ]
   typeset execCall='-n fixture-ns --request-timeout=300s exec'
-  execCall+=' virt-launcher-fixture-vm-abcde -- virsh qemu-agent-command'
-  execCall+=' --timeout 300 fixture-ns_fixture-vm '
+  execCall+=' virt-launcher-fixture-vm-abcde -c compute --'
+  execCall+=' virsh qemu-agent-command --timeout 300 fixture-ns_fixture-vm '
   [ "$(grep -c -F -- "${execCall}" "${OC_LOG}")" -eq 2 ]
 }
 
-@test 'guest-agent exec-crash launch failure exits 1 without a disconnect report or status poll' {
+@test 'bridge--host-guest exec-crash launch failure exits 1 without a disconnect report or status poll' {
   MakeGuestAgentOCMock
   LAUNCH_FAIL=1 RunGuestAgent exec-crash 'C:\fixture\inert.exe' /fixture-arg
   [ "${status}" -eq 1 ]
@@ -516,7 +518,7 @@ RunGuestAgent() {
   [ "$(grep -c 'guest-exec-status' "${OC_LOG}" || true)" -eq 0 ]
 }
 
-@test 'guest-agent exec-crash agent loss after an acknowledged launch is reported as a disconnect' {
+@test 'bridge--host-guest exec-crash agent loss after an acknowledged launch is reported as a disconnect' {
   MakeGuestAgentOCMock
   STATUS_REPLY=unreachable RunGuestAgent exec-crash 'C:\fixture\inert.exe'
   [ "${status}" -eq 0 ]
@@ -526,7 +528,7 @@ RunGuestAgent() {
   [ "$(grep -c -- '--timeout 5 fixture-ns_fixture-vm {"execute": "guest-exec-status"' "${OC_LOG}")" -eq 1 ]
 }
 
-@test 'guest-agent exec-crash that stays observable for the whole window exits 124, not success' {
+@test 'bridge--host-guest exec-crash that stays observable for the whole window exits 124, not success' {
   MakeGuestAgentOCMock
   guestAgentEnvArr+=(BSOD_TRIGGER_CONFIRM_TIMEOUT=1)
   STATUS_REPLY=running RunGuestAgent exec-crash 'C:\fixture\inert.exe'
@@ -535,18 +537,23 @@ RunGuestAgent() {
   [ "$(grep -c -- '--timeout 5 fixture-ns_fixture-vm {"execute": "guest-exec-status"' "${OC_LOG}")" -ge 1 ]
 }
 
-@test 'guest-agent unresolvable targets exit 1 before any agent command' {
+@test 'bridge--host-guest unresolvable targets exit 1 before any agent command' {
   MakeGuestAgentOCMock
   guestAgentEnvArr=()
   RunGuestAgent exec-crash 'C:\fixture\inert.exe'
-  [ "${status}" -eq 1 ]; [[ "${output}" == 'guest-agent: no VirtualMachineInstance found'* ]]
+  [ "${status}" -eq 1 ]; [[ "${output}" == 'bridge--host-guest: no VirtualMachineInstance found'* ]]
   VMI_ROWS=$'ns-a vm-a\nns-b vm-b' RunGuestAgent ping
   [ "${status}" -eq 1 ]; [[ "${output}" == *'multiple VMs found'* ]]
-  [ "$(grep -c ' get -A vmi ' "${OC_LOG}")" -eq 2 ]
+  typeset vmiQuery='^--request-timeout=20s get vmi'
+  [ "$(grep -c "${vmiQuery} -A -o " "${OC_LOG}")" -eq 2 ]
+  guestAgentEnvArr=(BSOD_DET__NAMESPACE=fixture-ns)
+  VMI_ROWS=$'fixture-ns vm-a\nfixture-ns vm-b' RunGuestAgent ping
+  [ "${status}" -eq 1 ]; [[ "${output}" == *'multiple VMs found'* ]]
+  [ "$(grep -c "${vmiQuery} -n fixture-ns -o " "${OC_LOG}")" -eq 1 ]
   [ "$(grep -c ' exec ' "${OC_LOG}" || true)" -eq 0 ]
 }
 
-@test 'guest-agent psfile uploads the script and companions to the Windows temp directory and runs it' {
+@test 'bridge--host-guest psfile uploads the script and companions to the Windows temp directory and runs it' {
   MakeGuestAgentOCMock
   printf 'Write-Output fixture\n' > "${BATS_TMPDIR}/configure-dumps.ps1"
   printf '{}\n' > "${BATS_TMPDIR}/crash-control.json"
@@ -559,7 +566,7 @@ RunGuestAgent() {
     "${OC_LOG}"
 }
 
-@test 'guest-agent ping and put report results; put reads the local file before contacting the cluster' {
+@test 'bridge--host-guest ping and put report results; put reads the local file before contacting the cluster' {
   MakeGuestAgentOCMock
   RunGuestAgent ping
   [ "${status}" -eq 0 ]; [ "${output}" = '{}' ]
@@ -573,20 +580,20 @@ RunGuestAgent() {
   [ ! -e "${OC_LOG}" ]
 }
 
-@test 'guest-agent runs directly through its shebang without calling oc' {
+@test 'bridge--host-guest runs directly through its shebang without calling oc' {
   MakeGuestAgentOCMock
   run env -i PATH="${BATS_TMPDIR}/mockbin:${PATH}" OC_LOG="${OC_LOG}" \
-    "${hostDir}/guest-agent.py"
-  [ "${status}" -eq 2 ]; [[ "${output}" == *'guest-agent.py ping'* ]]
+    "${hostDir}/bridge--host-guest.py"
+  [ "${status}" -eq 2 ]; [[ "${output}" == *'bridge--host-guest.py ping'* ]]
   [ ! -e "${OC_LOG}" ]
 }
 
-@test 'tracked callers provide the target variables guest-agent reads' {
+@test 'tracked callers provide the target variables bridge--host-guest reads' {
   typeset name='' caller=''
   typeset trigger="${REPO_ROOT}/src/scripts/crash-injector"
   trigger+='/trigger-bsod-intentional.sh'
   for name in NAMESPACE VM__NAME POD__NAME DOMAIN__NAME; do
-    grep -qF "environ.get('BSOD_DET__${name}', '')" "${hostDir}/guest-agent.py"
+    grep -qF "environ.get('BSOD_DET__${name}', '')" "${hostDir}/bridge--host-guest.py"
     for caller in preflight-rhov.sh watch-crash.sh; do
       grep -qE "^export .*BSOD_DET__${name}=" "${hostDir}/${caller}"
     done
@@ -594,10 +601,10 @@ RunGuestAgent() {
   done
 }
 
-@test 'tracked guest-agent callers use only supported subcommands' {
+@test 'tracked bridge--host-guest callers use only supported subcommands' {
   # Direct and BSOD_DET__GUEST_AGENT__BIN-wrapped call sites; helper and message mentions are not invocations.
   typeset subCmds=''
-  subCmds="$(grep -rhoE '(guest-agent\.py"|"\$\{guestAgent\[@\]\}") [a-z-]+' "${REPO_ROOT}/src" --include='*.sh' | awk '{print $2}' | sort -u)"
+  subCmds="$(grep -rhoE '(bridge--host-guest\.py"|"\$\{guestAgent\[@\]\}") [a-z-]+' "${REPO_ROOT}/src" --include='*.sh' | awk '{print $2}' | sort -u)"
   [[ "${subCmds}" == *exec-crash* ]]
   [ -z "$(grep -vxE 'ping|exec|exec-crash|put|psfile' <<<"${subCmds}" || true)" ]
 }

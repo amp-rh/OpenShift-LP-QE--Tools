@@ -127,19 +127,19 @@ timeout --signal=TERM --kill-after=5 15 oc --request-timeout=10s get vmi "${vm}"
 
 # Phase 2c: Upload NotMyFault binary — runs after preflight so QGA is confirmed working
 # Skipped if binary already present with correct size (golden image pre-installs it).
-typeset nmfGuestSize; nmfGuestSize="$(timeout --signal=TERM --kill-after=5 15 python3 "${hostDir}/guest-agent.py" exec powershell.exe -NoProfile -Command \
+typeset nmfGuestSize; nmfGuestSize="$(timeout --signal=TERM --kill-after=5 15 python3 "${hostDir}/bridge--host-guest.py" exec powershell.exe -NoProfile -Command \
   "(Get-Item 'C:\Temp\nmf\notmyfaultc64.exe' -ErrorAction SilentlyContinue)?.Length" 2>/dev/null || true)"
 if [[ "${nmfGuestSize}" == *"${nmfExpectedSize}"* ]]; then
   echo "trigger-bsod-intentional: NotMyFault present with correct size (${nmfExpectedSize} bytes) — skipping upload"
 else
   echo "trigger-bsod-intentional: NotMyFault missing or wrong size (guest=${nmfGuestSize}, expected=${nmfExpectedSize}) — uploading..."
-  timeout --signal=TERM --kill-after=5 60 python3 "${hostDir}/guest-agent.py" exec powershell.exe -NoProfile -Command \
+  timeout --signal=TERM --kill-after=5 60 python3 "${hostDir}/bridge--host-guest.py" exec powershell.exe -NoProfile -Command \
     "New-Item -ItemType Directory -Force -Path 'C:\Temp\nmf' | Out-Null" || Die 'cannot create C:\Temp\nmf on guest'
-  timeout --signal=TERM --kill-after=5 120 python3 "${hostDir}/guest-agent.py" put "${nmfBin}" 'C:\Temp\nmf\notmyfaultc64.exe' || Die 'NotMyFault upload to guest failed'
-  typeset nmfActualSize; nmfActualSize="$(timeout --signal=TERM --kill-after=5 15 python3 "${hostDir}/guest-agent.py" exec powershell.exe -NoProfile -Command \
+  timeout --signal=TERM --kill-after=5 120 python3 "${hostDir}/bridge--host-guest.py" put "${nmfBin}" 'C:\Temp\nmf\notmyfaultc64.exe' || Die 'NotMyFault upload to guest failed'
+  typeset nmfActualSize; nmfActualSize="$(timeout --signal=TERM --kill-after=5 15 python3 "${hostDir}/bridge--host-guest.py" exec powershell.exe -NoProfile -Command \
     "(Get-Item 'C:\Temp\nmf\notmyfaultc64.exe').Length" 2>/dev/null || true)"
   [[ "${nmfActualSize}" == *"${nmfExpectedSize}"* ]] || Die "NotMyFault upload corrupted: expected ${nmfExpectedSize} bytes, got ${nmfActualSize}"
-  timeout --signal=TERM --kill-after=5 15 python3 "${hostDir}/guest-agent.py" exec powershell.exe -NoProfile -Command \
+  timeout --signal=TERM --kill-after=5 15 python3 "${hostDir}/bridge--host-guest.py" exec powershell.exe -NoProfile -Command \
     "Unblock-File -Path 'C:\Temp\nmf\notmyfaultc64.exe' -ErrorAction SilentlyContinue" 2>/dev/null || true
   echo "trigger-bsod-intentional: NotMyFault uploaded and unblocked (${nmfExpectedSize} bytes)"
 fi
@@ -147,7 +147,7 @@ fi
 # Phase 3: Guest cleanup - ensure no stale dumps from previous runs exist on the VM
 # This prevents false positives from old dumps: we must verify empty state BEFORE injecting crash
 typeset cleanupResult=''
-cleanupResult="$(timeout --signal=TERM --kill-after=5 60 python3 "${hostDir}/guest-agent.py" exec powershell.exe -NoProfile -Command \
+cleanupResult="$(timeout --signal=TERM --kill-after=5 60 python3 "${hostDir}/bridge--host-guest.py" exec powershell.exe -NoProfile -Command \
   "Remove-Item 'C:\Windows\MEMORY.DMP' -Force -ErrorAction SilentlyContinue; Remove-Item 'C:\Windows\Minidump\*.dmp' -Force -ErrorAction SilentlyContinue; [ordered]@{memory=(Test-Path 'C:\Windows\MEMORY.DMP');minidumpCount=@(Get-ChildItem 'C:\Windows\Minidump\*.dmp' -ErrorAction SilentlyContinue).Count}|ConvertTo-Json -Compress")" || Die 'guest dump cleanup command failed or timed out'
 jq -e '.memory == false and .minidumpCount == 0' <<<"${cleanupResult}" >/dev/null || Die "guest dump cleanup could not be proven: ${cleanupResult}"
 
@@ -168,7 +168,7 @@ done
 
 # Phase 5: Inject crash - use NotMyFault to trigger intentional BSOD on guest VM
 # This waits for QGA to confirm process creation and delivery before returning
-timeout --signal=TERM --kill-after=5 90 python3 "${hostDir}/guest-agent.py" exec-crash \
+timeout --signal=TERM --kill-after=5 90 python3 "${hostDir}/bridge--host-guest.py" exec-crash \
   'C:\Temp\nmf\notmyfaultc64.exe' /accepteula /crash "${crashType}" >/dev/null || Die 'intentional guest crash command exited nonzero or did not disconnect as expected'
 
 # Phase 6: Wait for watcher completion - captures memory, logs, and extracted artifacts

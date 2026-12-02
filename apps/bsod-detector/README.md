@@ -844,7 +844,7 @@ apps/bsod-detector/
 │   │   │   ├── watch-crash.sh                 # BSOD detection + memory capture
 │   │   │   ├── preflight-rhov.sh              # Pre-run validation
 │   │   │   ├── extract--guest-os--crash-info.sh       # Offline NTFS extraction
-│   │   │   ├── guest-agent.py                 # QGA PowerShell tunnel
+│   │   │   ├── bridge--host-guest.py          # QGA PowerShell tunnel
 │   │   │   ├── parse-dump-header.sh           # Bugcheck code extraction
 │   │   │   ├── reliability.py                 # Artifact validation + summary
 │   │   │   └── collect-host-signals.sh        # KVM/Hyper-V signal parser

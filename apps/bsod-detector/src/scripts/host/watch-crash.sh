@@ -16,7 +16,7 @@ typeset captureTimeout="${BSOD_DET__CAPTURE__TIMEOUT:-300}"; typeset memoryTimeo
 typeset armedTimeout="${BSOD_DET__ARMED__TIMEOUT:-3600}"
 typeset runDir=''; typeset pvpanicFile=''; typeset pvpanicPid=''; typeset progressPid=''; typeset memoryAssociated=0
 typeset stageErrors=''; typeset pipelineLog=''; typeset summaryMode='natural-rhov'
-typeset -a guestAgent=(python3 "${scriptDir}/guest-agent.py")
+typeset -a guestAgent=(python3 "${scriptDir}/bridge--host-guest.py")
 [[ -z "${BSOD_DET__GUEST_AGENT__BIN:-}" ]] || guestAgent=("${BSOD_DET__GUEST_AGENT__BIN}")
 typeset hostSignalsBin="${BSOD_DET__HOST_SIGNALS__BIN:-${scriptDir}/collect-host-signals.sh}"
 

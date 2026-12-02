@@ -50,7 +50,7 @@ BSOD_DET__CONFIRM_TARGET="win2022-vm-hjoshi1" \
    └─ Write recovery-metadata.json
 4. Clean stale guest dumps (`MEMORY.DMP`, `Minidump/*.dmp`) and verify they are absent
 5. Start `watch-crash.sh` in the background and wait for its run-ID readiness marker
-6. Inject BSOD via guest-agent.py exec-crash notmyfaultc64.exe /crash <type>
+6. Inject BSOD via bridge--host-guest.py exec-crash notmyfaultc64.exe /crash <type>
 7. watch-crash.sh detects BSOD:
    ├─ Captures vm-memory.elf.tar.gz via virtctl memory-dump
    ├─ Captures screenshot, domain.xml, host-signals.json
@@ -134,7 +134,7 @@ cat $run/evidence-summary.json | jq '{ok,stageErrors,missingRequiredArtifactType
 Before running the pipeline:
 
 1. **VM Running**: `oc get vmi win2022-vm-hjoshi1 -n windows-bsod` shows `Running`
-2. **QGA healthy**: `python3 guest-agent.py ping` returns `{}`
+2. **QGA healthy**: `python3 bridge--host-guest.py ping` returns `{}`
 3. **Crash dump configured** (golden image settings — requires one prior reboot):
    - `CrashDumpEnabled=7` (Automatic)
    - `AutoReboot=0`

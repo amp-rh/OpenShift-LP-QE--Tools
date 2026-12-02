@@ -15,7 +15,7 @@ These scripts manage the full BSOD detection and artifact extraction pipeline or
 | `preflight-rhov.sh` | Fail-closed pre-run validation; generates recovery metadata |
 | `watch-crash.sh` | Background BSOD detection & memory capture orchestration |
 | `extract--guest-os--crash-info.sh` | Offline NTFS artifact extraction from stopped guest disk |
-| `guest-agent.py` | Python CLI for QEMU Guest Agent communication (PowerShell tunnel) |
+| `bridge--host-guest.py` | Python CLI for QEMU Guest Agent communication (PowerShell tunnel) |
 | `reliability.py` | Artifact validation, decision logic, summary generation |
 | `collect-host-signals.sh` | Parse host-side KVM/Hyper-V crash correlation signals |
 | `parse-dump-header.sh` | Extract Windows bugcheck code from crash dump headers |
@@ -51,7 +51,7 @@ These scripts manage the full BSOD detection and artifact extraction pipeline or
 - Exports `BSOD_DET__POD__NAME` and `BSOD_DET__DOMAIN__NAME` from metadata
 
 **Phase 2 — Guest cleanup**
-- Removes `C:\Windows\MEMORY.DMP` and `C:\Windows\Minidump\*.dmp` via guest-agent
+- Removes `C:\Windows\MEMORY.DMP` and `C:\Windows\Minidump\*.dmp` via `bridge--host-guest.py`
 - Verifies cleanup: `memory=false` and `minidumpCount=0` — Die if stale dumps remain
 
 **Phase 3 — Start watcher** (`watch-crash.sh`, background)
@@ -60,7 +60,7 @@ These scripts manage the full BSOD detection and artifact extraction pipeline or
 - Die if watcher exits before publishing readiness
 
 **Phase 4 — Inject BSOD** (`notmyfaultc64.exe`)
-- Calls `guest-agent.py exec-crash notmyfaultc64.exe /accepteula /crash <crashType>`
+- Calls `bridge--host-guest.py exec-crash notmyfaultc64.exe /accepteula /crash <crashType>`
 - Waits up to 90s for QGA to confirm crash delivery (disconnect = success)
 
 **Phase 5 — Wait for completion**
@@ -165,7 +165,7 @@ evidence-summary.json        (final pipeline verdict)
 - `BSOD_DET__COMMAND__TIMEOUT` must be a positive integer
 
 **2. Helper scripts present**
-- All pipeline helpers must exist and be readable: `guest-agent.py`, `reliability.py`, `extract--guest-os--crash-info.sh`, `collect-host-signals.sh`, `parse-dump-header.sh`
+- All pipeline helpers must exist and be readable: `bridge--host-guest.py`, `reliability.py`, `extract--guest-os--crash-info.sh`, `collect-host-signals.sh`, `parse-dump-header.sh`
 - Guest config inputs must exist: `configure-dumps.ps1`, `crash-control.json`
 
 **3. Evidence mount validation**
@@ -194,11 +194,11 @@ evidence-summary.json        (final pipeline verdict)
 - Pod must complete with `Succeeded` — die if `Failed` or timeout
 
 **6. QGA liveness**
-- QGA ping via `guest-agent.py ping` — 5 retries × 3s sleep
+- QGA ping via `bridge--host-guest.py ping` — 5 retries × 3s sleep
 - Die if all retries fail (VM not ready for crash injection)
 
 **7. Guest crash dump configuration**
-- Upload `configure-dumps.ps1` + `crash-control.json` to VM via guest-agent
+- Upload `configure-dumps.ps1` + `crash-control.json` to VM via `bridge--host-guest.py`
 - Run `configure-dumps.ps1 -DataFile crash-control.json`
 - Die if output fails any of:
   - `ok == true` — script ran successfully
@@ -305,14 +305,14 @@ guest-fs--crash-info--<partition>.tgz  (archive members: Windows/System32/winevt
 
 ---
 
-### `guest-agent.py`
+### `bridge--host-guest.py`
 
 **Purpose**: Tunnel PowerShell commands into Windows VM via qemu-guest-agent.
 
 **How it works**:
 ```
-guest-agent.py <cmd>
-  → oc exec virt-launcher-pod
+bridge--host-guest.py <cmd>
+  → oc exec virt-launcher-pod -c compute
     → virsh qemu-agent-command <domain> '<QMP JSON>'
       → qemu-guest-agent (Windows)
         → PowerShell / program execution
@@ -446,7 +446,7 @@ trigger-bsod-intentional.sh
   │    ├─ RestartVM
   │    └─ write evidence-summary.json
   │
-  └─ Inject BSOD via guest-agent.py exec-crash notmyfaultc64.exe /crash <type> after watcher readiness
+  └─ Inject BSOD via bridge--host-guest.py exec-crash notmyfaultc64.exe /crash <type> after watcher readiness
 ```
 
 ## Environment Variable Convention
@@ -480,7 +480,7 @@ All variables follow Red Hat Chaos Team naming: `BSOD_DET__[<COMPONENT>__]<NAME>
 #### Validation Sections
 
 1. **Input validation** (lines 107–147): DNS labels, run ID format, recovery image digest-pinning
-2. **Helper scripts present** (lines 149–151): Verify all pipeline helpers exist (guest-agent.py, reliability.py, etc.)
+2. **Helper scripts present** (lines 149–151): Verify all pipeline helpers exist (bridge--host-guest.py, reliability.py, etc.)
 3. **Evidence mount validation** (lines 153–198): Filesystem type, durability proof, run directory uniqueness
 4. **VM and VMI state** (lines 162–172): runStrategy=Manual, VMI phase=Running, PVC modes
 5. **Recovery image capability probe** (lines 169–172): Temporary pod validates bash + guestfish contract
@@ -592,7 +592,7 @@ Output, when its stage succeeds: `guest-fs--crash-info--<partition>.tgz`. It may
 
 ---
 
-### guest-agent.py
+### bridge--host-guest.py
 
 **Purpose**: Tunnel PowerShell commands into Windows VM via QEMU Guest Agent.
 
@@ -633,8 +633,8 @@ Output, when its stage succeeds: `guest-fs--crash-info--<partition>.tgz`. It may
 #### Communication Path
 
 ```
-guest-agent.py <cmd>
-  → oc exec virt-launcher-pod
+bridge--host-guest.py <cmd>
+  → oc exec virt-launcher-pod -c compute
     → virsh qemu-agent-command <domain> '<QMP JSON>'
       → qemu-guest-agent (Windows)
         → PowerShell / program execution

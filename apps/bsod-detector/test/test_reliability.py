@@ -256,10 +256,10 @@ class RawStdout(str):
 
 def SplitOC(argv):
     '''
-    Split an `oc` argv into (verb, Namespace, operands), dropping the `-n`,
-    `-A` and `--request-timeout` flags that precede `--`.
+    Split an `oc` argv into (verb, Namespace, container, operands), dropping
+    the `-n`, `-c`, `-A` and `--request-timeout` flags that precede `--`.
     '''
-    (verb, ns, operands) = ('', '', [])
+    (verb, ns, container, operands) = ('', '', '', [])
     remaining = argv[1:]
     while remaining:
         (token, remaining) = (remaining[0], remaining[1:])
@@ -268,10 +268,12 @@ def SplitOC(argv):
             break
         if (token == '-n'):
             (ns, remaining) = (remaining[0], remaining[1:])
+        elif (token == '-c'):
+            (container, remaining) = (remaining[0], remaining[1:])
         elif not (token.startswith('--request-timeout=') or (token == '-A')):
             if verb: operands.append(token)
             else: verb = token
-    return (verb, ns, operands)
+    return (verb, ns, container, operands)
 
 
 def FullWriteReply(arguments):
@@ -288,7 +290,8 @@ class FakeOC:
     one repeats). A dict is the `return` payload, a callable builds it from
     the QMP `arguments`, a RawStdout is printed as is, another str is a failed
     virsh call with that stderr text, and an exception instance is raised.
-    Any other call raises UnexpectedCall.
+    An agent command outside the `compute` container and any other call
+    raise UnexpectedCall.
     '''
 
     def __init__(self, pods=(), vmiRows=(), replies=None):
@@ -303,13 +306,15 @@ class FakeOC:
     def Run(self, argv, **kwargs):
         '''Record `argv` and answer it like `oc` would, from fixtures only.'''
         self.calls.append(list(argv))
-        (verb, _, operands) = SplitOC(argv)
+        (verb, _, container, operands) = SplitOC(argv)
         if ((verb == 'get') and (operands[:1] == ['pod'])):
             podRefs = '\n'.join(f'pod/{podName}' for podName in self.pods)
             return subprocess.CompletedProcess(argv, 0, podRefs, '')
         if ((verb == 'get') and (operands[:1] == ['vmi'])):
             vmiRows = '\n'.join(self.vmiRows)
             return subprocess.CompletedProcess(argv, 0, vmiRows, '')
+        if ((verb == 'exec') and (container != 'compute')):
+            raise UnexpectedCall(f'agent command outside compute: {argv}')
         qmpCommand = (json.loads(argv[-1]) if (verb == 'exec') else {})
         execute = qmpCommand.get('execute', '')
         if (execute not in self.replies):
@@ -331,7 +336,7 @@ class FakeOC:
         '''Return [verb, Namespace, kind] per `oc get` target lookup.'''
         return [
             [verb, ns, operands[0]]
-            for (verb, ns, operands) in map(SplitOC, self.calls)
+            for (verb, ns, _, operands) in map(SplitOC, self.calls)
             if (verb == 'get')
         ]
 
@@ -339,7 +344,7 @@ class FakeOC:
         '''Return (namespace, pod, domain, execute) per agent command.'''
         return [
             (ns, operands[0], call[-2], json.loads(call[-1])['execute'])
-            for (call, (verb, ns, operands)) in zip(
+            for (call, (verb, ns, _, operands)) in zip(
                 self.calls,
                 map(SplitOC, self.calls),
             )
@@ -397,16 +402,18 @@ inertExe = r'C:\fixture\inert.exe'
 
 class GuestAgentExitTests(unittest.TestCase):
     '''
-    guest-agent.py, fully mocked: no `oc`, cluster, guest or crash action is
-    ever reached.
+    bridge--host-guest.py, fully mocked: no `oc`, cluster, guest or crash
+    action is ever reached.
     '''
 
     @staticmethod
     def LoadModule():
-        '''Load guest-agent.py as a module; loading has no side effects.'''
-        scriptPath = HOST / 'guest-agent.py'
+        '''
+        Load bridge--host-guest.py as a module; loading has no side effects.
+        '''
+        scriptPath = HOST / 'bridge--host-guest.py'
         spec = importlib.util.spec_from_file_location(
-            'guest_agent',
+            'bridge_host_guest',
             scriptPath,
         )
         module = importlib.util.module_from_spec(spec)
@@ -466,7 +473,7 @@ class GuestAgentExitTests(unittest.TestCase):
 
     def RunMain(self, *cliArgs, environ=None):
         '''Run Main() with an explicit environment; return status, output.'''
-        argv = ['guest-agent.py', *cliArgs]
+        argv = ['bridge--host-guest.py', *cliArgs]
         environ = ({} if (environ is None) else environ)
         with self.CaptureOutput() as (stdout, stderr):
             status = self.module.Main(argv, environ)
@@ -539,7 +546,7 @@ class GuestAgentExitTests(unittest.TestCase):
         refusal = 'fixture launch refused'
         replies = {'guest-exec': [f'error: {refusal}']}
         fakeOC = self.UseOC(FakeOC(replies=replies))
-        argv = ['guest-agent.py', 'exec-crash', inertExe]
+        argv = ['bridge--host-guest.py', 'exec-crash', inertExe]
         with self.CaptureOutput() as (stdout, _):
             self.assertRaisesRegex(
                 RuntimeError,
@@ -569,7 +576,7 @@ class GuestAgentExitTests(unittest.TestCase):
         fakeOC = self.UseOC(FakeOC(vmiRows=[]))
         outcome = self.RunMain('exec-crash', inertExe)
         self.assertEqual(outcome, (1, '', (
-            'guest-agent: no VirtualMachineInstance found;'
+            'bridge--host-guest: no VirtualMachineInstance found;'
             ' set BSOD_DET__VM__NAME (and BSOD_DET__NAMESPACE)\n'
         )))
         self.assertEqual(fakeOC.AgentCalls(), [])
@@ -630,7 +637,7 @@ class GuestAgentExitTests(unittest.TestCase):
             'put <localPath> <guestPath>',
             'psfile <local.ps1>',
         ):
-            self.assertIn(f'guest-agent.py {usage}', stdout)
+            self.assertIn(f'bridge--host-guest.py {usage}', stdout)
         for (cliArgs, expectedStdout) in (
             (['get', r'C:\remote', 'local'], 'unknown cmd get\n'),
             (['exec-nowait', 'fixture.exe'], 'unknown cmd exec-nowait\n'),
@@ -657,10 +664,17 @@ class GuestAgentExitTests(unittest.TestCase):
             fakeOC.AgentCalls(),
             [('ns-a', 'pod-a', 'custom-domain', 'guest-ping')],
         )
-        self.assertEqual(fakeOC.calls[0][:-1], [
-            'oc', '-n', 'ns-a', '--request-timeout=10s', 'exec', 'pod-a', '--',
-            'virsh', 'qemu-agent-command', '--timeout', '10', 'custom-domain',
-        ])
+
+    def test_SendCommand_ExecSelectsComputeContainerBeforeCommand(self):
+        fakeOC = self.UseOC(FakeOC(replies={'guest-ping': [{}]}))
+        (status, stdout, _) = self.RunMain('ping', environ=explicitTarget)
+        self.assertEqual((status, stdout), (0, '{}\n'))
+        self.assertEqual(fakeOC.calls, [[
+            'oc', '-n', 'ns-a', '--request-timeout=10s',
+            'exec', 'pod-a', '-c', 'compute', '--',
+            'virsh', 'qemu-agent-command', '--timeout', '10', 'ns-a_vm-a',
+            '{"execute": "guest-ping"}',
+        ]])
 
     def test_ResolveTarget_ResolvesOncePerInstance(self):
         podA = 'virt-launcher-vm-a-abcde'
@@ -725,7 +739,7 @@ class GuestAgentExitTests(unittest.TestCase):
             self.Resolve(ns='ns-v'),
             ('ns-v', 'vm-v', podV, 'ns-v_vm-v'),
         )
-        self.assertEqual(fakeOC.calls[0][2:6], ['get', '-n', 'ns-v', 'vmi'])
+        self.assertEqual(fakeOC.calls[0][2:6], ['get', 'vmi', '-n', 'ns-v'])
         # A domain name without '_' is used as is and names neither part.
         self.assertEqual(
             self.Resolve(domName='custom-domain'),
@@ -744,6 +758,40 @@ class GuestAgentExitTests(unittest.TestCase):
             str(raised.exception),
             'No running virt-launcher pod for VM `vm-z` in ns `ns-v`.',
         )
+
+    def test_ResolveTarget_VMIQueryPutsScopeAfterResourceType(self):
+        podV = 'virt-launcher-vm-v-abcde'
+        vmiFormat = (
+            'jsonpath={range .items[*]}'
+            '{.metadata.namespace} {.metadata.name}{"\\n"}{end}'
+        )
+        targetError = self.module.TargetError
+        for (target, vmiScope) in (
+            ({}, ['-A']),
+            ({'ns': 'ns-v'}, ['-n', 'ns-v']),
+        ):
+            vmiQuery = [
+                'oc', '--request-timeout=20s',
+                'get', 'vmi', *vmiScope, '-o', vmiFormat,
+            ]
+            with self.subTest(vmiScope=vmiScope):
+                fakeOC = self.UseOC(FakeOC(pods=[podV]))
+                for (vmiRows, failure) in (
+                    ([], 'no VirtualMachineInstance found'),
+                    (['ns-v vm-v', 'ns-v vm-w'], 'multiple VMs found'),
+                ):
+                    fakeOC.vmiRows = vmiRows
+                    with self.assertRaisesRegex(targetError, failure):
+                        self.Resolve(**target)
+                fakeOC.vmiRows = ['ns-v vm-v']
+                self.assertEqual(
+                    self.Resolve(**target),
+                    ('ns-v', 'vm-v', podV, 'ns-v_vm-v'),
+                )
+                self.assertEqual(fakeOC.calls, [vmiQuery] * 3 + [[
+                    'oc', '--request-timeout=20s',
+                    'get', '-n', 'ns-v', 'pod', '-o', 'name',
+                ]])
 
     def test_GuestExec_StatusErrorsRetryUntilTheLastTenSeconds(self):
         guestAgent = self.module.GuestAgent()
@@ -916,12 +964,12 @@ class GuestAgentExitTests(unittest.TestCase):
         ])
         self.assertIn(f'uploaded 3 bytes -> {scriptGuest}', stderr)
 
-    def test_GuestAgentScript_ClassAnnotationsLoadOnPython39(self):
+    def test_BridgeScript_ClassAnnotationsLoadOnPython39(self):
         '''
         Without postponed annotations, Python 3.9-3.13 evaluate a method's
         annotations before its class name exists.
         '''
-        tree = ast.parse((HOST / 'guest-agent.py').read_text())
+        tree = ast.parse((HOST / 'bridge--host-guest.py').read_text())
         postponed = any(
             (
                 isinstance(node, ast.ImportFrom) and
@@ -949,12 +997,18 @@ class GuestAgentExitTests(unittest.TestCase):
                 with self.subTest(method=f'{classNode.name}.{method.name}'):
                     self.assertTrue(loadable)
 
-    def test_GuestAgentScript_HoldsNoMutableStateAndHintsEvaluate(self):
+    def test_BridgeScript_HoldsNoMutableStateAndHintsEvaluate(self):
         # Unpatched copy: setUp() swaps this test's `subprocess` and `time`.
         module = self.LoadModule()
         kinds = (inspect.ismodule, inspect.isclass, inspect.isfunction)
         for (name, value) in vars(module).items():
-            if (name.startswith('__') or (value is __future__.annotations)):
+            # Names imported from `typing` (e.g. the Optional special form)
+            #   are immutable type-hint constructs.
+            if (
+                name.startswith('__') or
+                (value is __future__.annotations) or
+                (getattr(typing, name, object()) is value)
+            ):
                 continue
             with self.subTest(name=name):
                 self.assertTrue(any(isKind(value) for isKind in kinds))

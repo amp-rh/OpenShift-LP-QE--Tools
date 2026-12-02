@@ -16,7 +16,7 @@ typeset diskTarget=''; typeset memoryPvc="${BSOD_DET__MEMORY__DUMP_PVC:-}"; type
 typeset evidenceRoot="${BSOD_DET__EVIDENCE__MOUNT:-}"; typeset evidenceKind="${BSOD_EVIDENCE_VOLUME_KIND:-}"
 typeset evidenceId="${BSOD_DET__EVIDENCE__STORAGE_ID:-}"
 typeset probePod=''; typeset probeCreated=0; typeset temporaryDir=''
-typeset -a guestAgent=(python3 "${scriptDir}/guest-agent.py")
+typeset -a guestAgent=(python3 "${scriptDir}/bridge--host-guest.py")
 [[ -z "${BSOD_DET__GUEST_AGENT__BIN:-}" ]] || guestAgent=("${BSOD_DET__GUEST_AGENT__BIN}")
 
 function Die () { echo "preflight-rhov: ERROR: $*" >&2; exit 1; }
@@ -71,7 +71,7 @@ ValidName "${ns}" namespace; ValidName "${vm}" VM; ValidName "${snapClass}" snap
 
 for tool in oc virtctl jq python3 sha256sum findmnt timeout realpath sync; do RequireCommand "${tool}"; done
 # Verify all helper scripts exist and are readable (will be invoked by watch-crash.sh and extract--guest-os--crash-info.sh)
-for helper in guest-agent.py reliability.py extract--guest-os--crash-info.sh collect-host-signals.sh parse-dump-header.sh; do
+for helper in bridge--host-guest.py reliability.py extract--guest-os--crash-info.sh collect-host-signals.sh parse-dump-header.sh; do
   [[ -r "${scriptDir}/${helper}" ]] || Die "required helper missing: ${scriptDir}/${helper}"
 done
 [[ -r "${configureScript}" && -r "${crashControlFile}" ]] || Die 'guest configuration inputs are missing'
@@ -252,18 +252,18 @@ export BSOD_DET__NAMESPACE="${ns}" BSOD_DET__VM__NAME="${vm}" BSOD_DET__POD__NAM
 function BootstrapQGA () {
   typeset msiUrl="${BSOD_DET__QEMU_GA_MSI_URL:-https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/latest-virtio/qemu-ga-x86_64.msi}"
   typeset msiLocal; msiLocal="$(mktemp /tmp/qemu-ga-bootstrap-XXXXXX.msi)"
-  echo "preflight-rhov: QGA not responding — attempting qemu-ga bootstrap via guest-agent.py" >&2
+  echo "preflight-rhov: QGA not responding — attempting qemu-ga bootstrap via bridge--host-guest.py" >&2
   if ! RunTimed 120 curl -fsSL -o "${msiLocal}" "${msiUrl}"; then
     echo "preflight-rhov: WARN: qemu-ga MSI download failed from ${msiUrl}" >&2
     rm -f "${msiLocal}"; return 1
   fi
   echo "preflight-rhov: qemu-ga MSI downloaded ($(du -h "${msiLocal}" | cut -f1))" >&2
   if ! RunTimed 180 "${guestAgent[@]}" put "${msiLocal}" 'C:\Temp\qemu-ga-x86_64.msi' 2>/dev/null; then
-    echo "preflight-rhov: WARN: guest-agent.py put failed — QGA service may not be present in the VM" >&2
+    echo "preflight-rhov: WARN: bridge--host-guest.py put failed — QGA service may not be present in the VM" >&2
     rm -f "${msiLocal}"; return 1
   fi
   rm -f "${msiLocal}"
-  echo "preflight-rhov: qemu-ga MSI uploaded to VM via guest-agent.py" >&2
+  echo "preflight-rhov: qemu-ga MSI uploaded to VM via bridge--host-guest.py" >&2
   if ! RunTimed 120 "${guestAgent[@]}" exec \
     'C:\Windows\System32\msiexec.exe' '/i' 'C:\Temp\qemu-ga-x86_64.msi' '/quiet' '/norestart' 2>/dev/null; then
     echo "preflight-rhov: WARN: qemu-ga MSI install failed" >&2

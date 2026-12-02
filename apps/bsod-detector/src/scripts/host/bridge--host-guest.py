@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
 '''
-guest-agent.py -- drive a KubeVirt Windows guest through the qemu-guest-agent.
+bridge--host-guest.py -- drive a KubeVirt Windows guest through the
+qemu-guest-agent.
 
-Every agent command runs as
-    oc -n <ns> exec <virt-launcher-pod> -- \\
+Every agent command runs in the virt-launcher Pod's compute container as
+    oc -n <ns> exec <virt-launcher-pod> -c compute -- \\
         virsh qemu-agent-command <domain> '<qmp-json>'
 so no SSH, guest network access or guest credentials are needed; guest-exec
 runs with the agent service's privileges (`nt authority\\system` on Windows).
 
 USAGE
-    guest-agent.py ping
+    bridge--host-guest.py ping
         Agent liveness check; prints the reply ({}).
-    guest-agent.py exec <program> [args...]
+    bridge--host-guest.py exec <program> [args...]
         Run, poll up to 600s for exit, relay output and exit code.
-    guest-agent.py exec-crash <program> [args...]
+    bridge--host-guest.py exec-crash <program> [args...]
         Launch a crash trigger; agent loss after launch = success.
-    guest-agent.py put <localPath> <guestPath>
+    bridge--host-guest.py put <localPath> <guestPath>
         Upload a file.
-    guest-agent.py psfile <local.ps1> [args...]
-    guest-agent.py psfile <local.ps1>
+    bridge--host-guest.py psfile <local.ps1> [args...]
+    bridge--host-guest.py psfile <local.ps1>
             [--companion <localPath> <guestPath>]... [-- args...]
         Upload a PowerShell script to C:\\Windows\\Temp and run it.
 
@@ -49,8 +50,8 @@ import os
 import subprocess
 import sys
 import time
-import typing
 from collections.abc import Mapping
+from typing import Any, NamedTuple, Optional
 
 
 class TargetError(Exception):
@@ -63,7 +64,7 @@ class TargetError(Exception):
     '''
 
 
-class GuestTarget(typing.NamedTuple):
+class GuestTarget(NamedTuple):
     '''Resolved Namespace, VM, virt-launcher Pod and libvirt domain.'''
     ns: str
     vmName: str
@@ -108,8 +109,8 @@ def Log(message: str) -> None:
 
 def ExitedResult(
     pid: int,
-    status: dict[str, typing.Any],
-) -> dict[str, typing.Any]:
+    status: dict[str, Any],
+) -> dict[str, Any]:
     '''
     Convert an exited guest-exec-status reply into
     {pid, exitcode, stdout, stderr}; undecodable bytes are replaced.
@@ -146,7 +147,7 @@ class GuestAgent:
         self.vmName = vmName
         self.podName = podName
         self.domName = domName
-        self.target: typing.Optional[GuestTarget] = None
+        self.target: Optional[GuestTarget] = None
 
     @classmethod
     def FromEnvironment(cls, environ: Mapping[str, str]) -> 'GuestAgent':
@@ -184,7 +185,7 @@ class GuestAgent:
                 '{.metadata.namespace} {.metadata.name}{"\\n"}{end}'
             )
             vmiRows = RunOC(
-                ['get', *vmiScope, 'vmi', '-o', vmiFormat]
+                ['get', 'vmi', *vmiScope, '-o', vmiFormat]
             ).splitlines()
             if not vmiRows:
                 raise TargetError(
@@ -222,9 +223,9 @@ class GuestAgent:
 
     def SendCommand(
         self,
-        qmpCommand: dict[str, typing.Any],
+        qmpCommand: dict[str, Any],
         timeout: int = 300,
-    ) -> typing.Any:
+    ) -> Any:
         '''
         Send one QMP command and return the reply's `return` payload.
 
@@ -239,7 +240,7 @@ class GuestAgent:
             completed = subprocess.run(
                 [
                     'oc', '-n', target.ns, f'--request-timeout={timeout}s',
-                    'exec', target.podName, '--',
+                    'exec', target.podName, '-c', 'compute', '--',
                     'virsh', 'qemu-agent-command', '--timeout', str(timeout),
                     target.domName, json.dumps(qmpCommand),
                 ],
@@ -276,9 +277,9 @@ class GuestAgent:
         )
         return int(launched['pid'])
 
-    def GetExecStatus(self, pid: int, timeout: int) -> dict[str, typing.Any]:
+    def GetExecStatus(self, pid: int, timeout: int) -> dict[str, Any]:
         '''Return the raw guest-exec-status reply for a guest PID.'''
-        status: dict[str, typing.Any] = self.SendCommand(
+        status: dict[str, Any] = self.SendCommand(
             {'execute': 'guest-exec-status', 'arguments': {'pid': pid}},
             timeout=timeout,
         )
@@ -289,7 +290,7 @@ class GuestAgent:
         path: str,
         args: list[str],
         pollTimeout: int = 600,
-    ) -> dict[str, typing.Any]:
+    ) -> dict[str, Any]:
         '''
         Run a guest program and poll for up to `pollTimeout` seconds until it
         exits.
@@ -323,7 +324,7 @@ class GuestAgent:
         path: str,
         args: list[str],
         pollTimeout: int = 45,
-    ) -> dict[str, typing.Any]:
+    ) -> dict[str, Any]:
         '''
         Launch a crash-inducing guest program and report how it ended.
 
@@ -401,7 +402,7 @@ class GuestAgent:
         return fileSize
 
 
-def PrintExecResult(result: dict[str, typing.Any]) -> int:
+def PrintExecResult(result: dict[str, Any]) -> int:
     '''
     Relay a guest command's output; return its exit code, 124 on timeout or
     125 without an exit code.
@@ -518,7 +519,7 @@ def Main(argv: list[str], environ: Mapping[str, str]) -> int:
                 guestAgent.GuestExec('powershell.exe', psCommand)
             )
     except TargetError as err:
-        Log(f'guest-agent: {err}')
+        Log(f'bridge--host-guest: {err}')
         return 1
     print('unknown cmd', subCmd)
     return 2

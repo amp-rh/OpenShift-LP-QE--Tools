@@ -29,7 +29,7 @@ A catalog of what ships in this tool and why each file is kept.
 ### Access / lifecycle
 | File | Description |
 |---|---|
-| `guest-agent.py` | Drive a KubeVirt guest via the qemu-guest-agent. |
+| `bridge--host-guest.py` | Drive a KubeVirt guest via the qemu-guest-agent. |
 
 ---
 
