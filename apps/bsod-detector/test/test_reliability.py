@@ -8,6 +8,7 @@ import importlib.util
 import inspect
 import io
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -397,7 +398,21 @@ explicitTarget = types.MappingProxyType({
     'BSOD_DET__VM__NAME': 'vm-a',
     'BSOD_DET__POD__NAME': 'pod-a',
 })
+ambientTarget = types.MappingProxyType({
+    'BSOD_DET__NS': 'ns-env',
+    'BSOD_DET__VM__NAME': 'vm-env',
+    'BSOD_DET__POD__NAME': 'pod-env',
+    'BSOD_DET__DOM__NAME': 'dom-env',
+})
 inertExe = r'C:\fixture\inert.exe'
+noVMIError = (
+    'bridge--host-guest: no VirtualMachineInstance found;'
+    ' set BSOD_DET__VM__NAME (and BSOD_DET__NS)\n'
+)
+companionUsage = (
+    'The `psfile` expects --companion <local> <guest-path> '
+    'entries followed by -- and PowerShell args.'
+)
 
 
 class GuestAgentExitTests(unittest.TestCase):
@@ -428,6 +443,9 @@ class GuestAgentExitTests(unittest.TestCase):
         # Fail closed: any subprocess call not answered by a FakeOC errors the
         # test instead of running.
         self.UseOC(None)
+        # A GuestAgent built without an environ mapping reads os.environ, so
+        # no ambient BSOD_DET__* target may reach it.
+        self.SetAmbientTarget({})
         self.clock = FakeClock()
         self.Patch(self.module, 'time', new=types.SimpleNamespace(
             time=self.clock.Now,
@@ -440,6 +458,18 @@ class GuestAgentExitTests(unittest.TestCase):
         patcher = mock.patch.object(target, name, **kwargs)
         self.addCleanup(patcher.stop)
         return patcher.start()
+
+    def SetAmbientTarget(self, target):
+        '''
+        Replace the BSOD_DET__* keys of os.environ with `target` for this test
+        only.
+        '''
+        patcher = mock.patch.dict(os.environ)
+        self.addCleanup(patcher.stop)
+        patcher.start()
+        staleKeys = [key for key in os.environ if key.startswith('BSOD_DET__')]
+        for key in staleKeys: del os.environ[key]
+        os.environ.update(target)
 
     def PatchAgent(self, name, **kwargs):
         '''Patch the GuestAgent attribute `name` for this test only.'''
@@ -480,7 +510,11 @@ class GuestAgentExitTests(unittest.TestCase):
         return (status, stdout.getvalue(), stderr.getvalue())
 
     def Resolve(self, **target):
-        '''Resolve the target of a new GuestAgent built from `target`.'''
+        '''
+        Resolve the target of a new GuestAgent built from the `target`
+        keywords; omitted fields come from a passed `environ`, else from the
+        os.environ that setUp() cleared of BSOD_DET__* keys.
+        '''
         return self.module.GuestAgent(**target).ResolveTarget()
 
     def test_Main_ExecPropagatesNonzeroGuestExit(self):
@@ -537,10 +571,7 @@ class GuestAgentExitTests(unittest.TestCase):
             with self.subTest(malformed=malformed):
                 with self.assertRaises(ValueError) as raised:
                     self.module.ParsePSfileArgs(malformed)
-                self.assertEqual(str(raised.exception), (
-                    'The `psfile` expects --companion <local> <guest-path> '
-                    'entries followed by -- and PowerShell args.'
-                ))
+                self.assertEqual(str(raised.exception), companionUsage)
 
     def test_Main_ExecCrashLaunchFailureIsNotReportedAsDisconnect(self):
         refusal = 'fixture launch refused'
@@ -575,10 +606,7 @@ class GuestAgentExitTests(unittest.TestCase):
     def test_Main_ExecCrashUnresolvableTargetFailsBeforeLaunch(self):
         fakeOC = self.UseOC(FakeOC(vmiRows=[]))
         outcome = self.RunMain('exec-crash', inertExe)
-        self.assertEqual(outcome, (1, '', (
-            'bridge--host-guest: no VirtualMachineInstance found;'
-            ' set BSOD_DET__VM__NAME (and BSOD_DET__NS)\n'
-        )))
+        self.assertEqual(outcome, (1, '', noVMIError))
         self.assertEqual(fakeOC.AgentCalls(), [])
 
     def test_Main_ExecCrashInvalidConfirmTimeoutNeverLaunches(self):
@@ -589,7 +617,7 @@ class GuestAgentExitTests(unittest.TestCase):
         sendCommand.assert_not_called()
 
     def test_SendCommand_TransportFailuresBecomeRuntimeError(self):
-        guestAgent = self.module.GuestAgent.FromEnvironment(explicitTarget)
+        guestAgent = self.module.GuestAgent(environ=explicitTarget)
         pingCommand = {'execute': 'guest-ping'}
         for (reply, expected) in (
             (
@@ -638,21 +666,22 @@ class GuestAgentExitTests(unittest.TestCase):
             'psfile <local.ps1>',
         ):
             self.assertIn(f'bridge--host-guest.py {usage}', stdout)
-        for (cliArgs, expectedStdout) in (
-            (['get', r'C:\remote', 'local'], 'unknown cmd get\n'),
-            (['exec-nowait', 'fixture.exe'], 'unknown cmd exec-nowait\n'),
-            (['bogus'], 'unknown cmd bogus\n'),
-            (['exec'], ''),
-            (['exec-crash'], ''),
-            (['psfile'], ''),
-            (['put'], ''),
-            (['put', 'local-only'], ''),
-            (['psfile', 'script.ps1', '--companion', 'local.json'], ''),
+        putUsage = 'put requires a local path and a guest path\n'
+        malformedPSfile = ['psfile', 'script.ps1', '--companion', 'local.json']
+        for (cliArgs, expectedStdout, expectedStderr) in (
+            (['get', r'C:\remote', 'local'], 'unknown cmd get\n', ''),
+            (['exec-nowait', 'fixture.exe'], 'unknown cmd exec-nowait\n', ''),
+            (['bogus'], 'unknown cmd bogus\n', ''),
+            (['exec'], '', 'exec requires a program\n'),
+            (['exec-crash'], '', 'exec-crash requires a program\n'),
+            (['psfile'], '', 'psfile requires a local PowerShell file\n'),
+            (['put'], '', putUsage),
+            (['put', 'local-only'], '', putUsage),
+            (malformedPSfile, '', f'{companionUsage}\n'),
         ):
             with self.subTest(cliArgs=cliArgs):
-                (status, stdout, stderr) = self.RunMain(*cliArgs)
-                self.assertEqual((status, stdout), (2, expectedStdout))
-                self.assertEqual(bool(stderr), not expectedStdout)
+                outcome = self.RunMain(*cliArgs)
+                self.assertEqual(outcome, (2, expectedStdout, expectedStderr))
 
     def test_ResolveTarget_ExplicitTargetNeedsNoLookups(self):
         fakeOC = self.UseOC(FakeOC(replies={'guest-ping': [{}]}))
@@ -715,6 +744,116 @@ class GuestAgentExitTests(unittest.TestCase):
             [agentCall[:3] for agentCall in fakeOC.AgentCalls()],
             [('ns-a', podA, 'ns-a_vm-a'), ('ns-b', podB, 'ns-b_vm-b')],
         )
+
+    def test_GuestAgent_OnlyOmittedFieldsFallBackToEnvironment(self):
+        self.SetAmbientTarget(ambientTarget)
+        fromEnv = ('ns-env', 'vm-env', 'pod-env', 'dom-env')
+        explicitFields = {
+            'ns': 'ns-x',
+            'vmName': 'vm-x',
+            'podName': 'pod-x',
+            'domName': 'dom-x',
+        }
+        for (kwargs, expected) in (
+            ({}, fromEnv),
+            ({'ns': None, 'domName': None}, fromEnv),
+            ({'ns': 'foo'}, ('foo', 'vm-env', 'pod-env', 'dom-env')),
+            ({'ns': '', 'podName': ''}, ('', 'vm-env', '', 'dom-env')),
+            (explicitFields, ('ns-x', 'vm-x', 'pod-x', 'dom-x')),
+            ({'environ': {}}, ('', '', '', '')),
+            ({'ns': 'foo', 'environ': {}}, ('foo', '', '', '')),
+            ({'environ': explicitTarget}, ('ns-a', 'vm-a', 'pod-a', '')),
+            (
+                {'vmName': 'vm-x', 'environ': explicitTarget},
+                ('ns-a', 'vm-x', 'pod-a', ''),
+            ),
+        ):
+            with self.subTest(kwargs=kwargs):
+                guestAgent = self.module.GuestAgent(**kwargs)
+                fields = (
+                    guestAgent.ns,
+                    guestAgent.vmName,
+                    guestAgent.podName,
+                    guestAgent.domName,
+                )
+                self.assertEqual(fields, expected)
+                # Construction never resolves the target (setUp() blocks
+                # every subprocess call).
+                self.assertIsNone(guestAgent.target)
+
+    def test_GuestAgent_EnvironIsKeywordOnly(self):
+        with self.assertRaises(TypeError):
+            self.module.GuestAgent('ns-x', 'vm-x', 'pod-x', 'dom-x', {})
+
+    def test_GuestAgent_ReadsOSEnvironAtConstructionNotResolution(self):
+        fakeOC = self.UseOC(FakeOC())
+        guestAgent = self.module.GuestAgent()
+        self.SetAmbientTarget(ambientTarget)
+        self.assertEqual(self.module.GuestAgent().ns, 'ns-env')
+        self.assertEqual(guestAgent.ns, '')
+        self.assertEqual(fakeOC.calls, [])
+        # The instance keeps its construction-time (empty) target, so it
+        # falls back to cluster-wide discovery instead of the later values.
+        with self.assertRaisesRegex(
+            self.module.TargetError,
+            'no VirtualMachineInstance found',
+        ):
+            guestAgent.ResolveTarget()
+        self.assertEqual(fakeOC.Lookups(), [['get', '', 'vmi']])
+        self.assertIn('-A', fakeOC.calls[0])
+
+    def test_ResolveTarget_PartialInputKeepsExistingPrecedence(self):
+        podD = 'virt-launcher-vm-d-abcde'
+        podA = 'virt-launcher-vm-a-abcde'
+        fakeOC = self.UseOC(FakeOC(pods=[podD, podA]))
+        # Pins existing precedence, not a consistency check: an explicit
+        # Namespace beats the environment domain's, which still supplies the
+        # VM and is kept as is.
+        domainOnly = {'BSOD_DET__DOM__NAME': 'ns-d_vm-d'}
+        self.assertEqual(
+            self.Resolve(ns='foo', environ=domainOnly),
+            ('foo', 'vm-d', podD, 'ns-d_vm-d'),
+        )
+        self.assertEqual(fakeOC.Lookups(), [['get', 'foo', 'pod']])
+        fakeOC.calls.clear()
+        # An explicit blank Namespace ignores BSOD_DET__NS and is derived
+        # from the domain like an unset one.
+        self.assertEqual(
+            self.Resolve(
+                ns='',
+                podName='pod-x',
+                environ=dict(domainOnly, BSOD_DET__NS='ns-env'),
+            ),
+            ('ns-d', 'vm-d', 'pod-x', 'ns-d_vm-d'),
+        )
+        self.assertEqual(fakeOC.calls, [])
+        # An explicit Pod needs no lookup; an explicit blank Pod is looked up
+        # instead of taken from the environment.
+        self.assertEqual(
+            self.Resolve(podName='pod-x', environ=explicitTarget),
+            ('ns-a', 'vm-a', 'pod-x', 'ns-a_vm-a'),
+        )
+        self.assertEqual(fakeOC.calls, [])
+        self.assertEqual(
+            self.Resolve(podName='', environ=explicitTarget),
+            ('ns-a', 'vm-a', podA, 'ns-a_vm-a'),
+        )
+        self.assertEqual(fakeOC.Lookups(), [['get', 'ns-a', 'pod']])
+
+    def test_Main_BuildsGuestAgentFromItsEnvironMappingOnly(self):
+        self.SetAmbientTarget(ambientTarget)
+        fakeOC = self.UseOC(FakeOC(replies={'guest-ping': [{}]}))
+        (status, stdout, _) = self.RunMain('ping', environ=explicitTarget)
+        self.assertEqual((status, stdout), (0, '{}\n'))
+        self.assertEqual(
+            fakeOC.AgentCalls(),
+            [('ns-a', 'pod-a', 'ns-a_vm-a', 'guest-ping')],
+        )
+        fakeOC.calls.clear()
+        # An empty mapping is authoritative: the ambient target is not used.
+        self.assertEqual(self.RunMain('ping'), (1, '', noVMIError))
+        self.assertEqual(fakeOC.Lookups(), [['get', '', 'vmi']])
+        self.assertEqual(fakeOC.AgentCalls(), [])
 
     def test_ResolveTarget_DerivationRules(self):
         podV = 'virt-launcher-vm-v-abcde'
@@ -863,7 +1002,7 @@ class GuestAgentExitTests(unittest.TestCase):
             'guest-file-write': [FullWriteReply],
             'guest-file-close': [{}],
         }))
-        guestAgent = self.module.GuestAgent.FromEnvironment(explicitTarget)
+        guestAgent = self.module.GuestAgent(environ=explicitTarget)
         openMock = self.PatchOpen(payload)
         with self.CaptureOutput() as (_, stderr):
             fileSize = guestAgent.GuestPut('payload.bin', guestPath)
@@ -1021,7 +1160,7 @@ class GuestAgentExitTests(unittest.TestCase):
             for value in namespace.values()
             if inspect.isfunction(value)
         ]
-        callables += [module.GuestAgent.FromEnvironment, module.GuestTarget]
+        callables += [module.GuestTarget]
         for annotated in callables:
             with self.subTest(callable=annotated.__qualname__):
                 typing.get_type_hints(annotated, vars(module))

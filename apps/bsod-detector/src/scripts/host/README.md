@@ -318,7 +318,7 @@ bridge--host-guest.py <cmd>
         → PowerShell / program execution
 ```
 
-**Environment Variables** (re-read at resolve time, not just import time):
+**Environment Variables** (read when each invocation creates its `GuestAgent`, never at import time):
 
 | Variable | Purpose |
 |---|---|

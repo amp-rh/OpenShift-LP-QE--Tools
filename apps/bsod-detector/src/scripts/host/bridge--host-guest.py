@@ -137,26 +137,34 @@ class GuestAgent:
 
     def __init__(
         self,
-        ns: str = '',
-        vmName: str = '',
-        podName: str = '',
-        domName: str = '',
+        ns: Optional[str] = None,
+        vmName: Optional[str] = None,
+        podName: Optional[str] = None,
+        domName: Optional[str] = None,
+        *,
+        environ: Optional[Mapping[str, str]] = None,
     ) -> None:
+        '''
+        Take each target field from its argument; only an omitted (None)
+        field falls back to its BSOD_DET__* key. The keys come from `environ`
+        when given (even if empty), else from `os.environ`, and are read here,
+        not when the target resolves.
+
+        ResolveTarget derives or looks up an explicit `''` like an unset
+        field, but uses a non-empty Pod or domain as is, even one that came
+        from the environment for an overridden `ns` or `vmName`; pass
+        `podName=''` and `domName=''` to force their lookup and derivation.
+        '''
+        if (environ is None): environ = os.environ
+        if (ns is None): ns = environ.get('BSOD_DET__NS', '')
+        if (vmName is None): vmName = environ.get('BSOD_DET__VM__NAME', '')
+        if (podName is None): podName = environ.get('BSOD_DET__POD__NAME', '')
+        if (domName is None): domName = environ.get('BSOD_DET__DOM__NAME', '')
         self.ns = ns
         self.vmName = vmName
         self.podName = podName
         self.domName = domName
         self.target: Optional[GuestTarget] = None
-
-    @classmethod
-    def FromEnvironment(cls, environ: Mapping[str, str]) -> 'GuestAgent':
-        '''Create a client from the BSOD_DET__* target variables.'''
-        return cls(
-            ns=environ.get('BSOD_DET__NS', ''),
-            vmName=environ.get('BSOD_DET__VM__NAME', ''),
-            podName=environ.get('BSOD_DET__POD__NAME', ''),
-            domName=environ.get('BSOD_DET__DOM__NAME', ''),
-        )
 
     def ResolveTarget(self) -> GuestTarget:
         '''
@@ -459,8 +467,8 @@ def Main(argv: list[str], environ: Mapping[str, str]) -> int:
         print(__doc__)
         return 2
     subCmd = argv[1]
-    # Subcommand -> (required argument count, usage text); ping needs none,
-    # and unknown commands reach 'unknown cmd' below.
+    # subCmd -> (argCount, argText); others default to (0, ''): ping needs
+    # none and unknown commands reach 'unknown cmd' below.
     requiredArgs = {
         'exec': (1, 'a program'),
         'exec-crash': (1, 'a program'),
@@ -471,7 +479,7 @@ def Main(argv: list[str], environ: Mapping[str, str]) -> int:
     if (len(argv) < (2 + argCount)):
         Log(f'{subCmd} requires {argText}')
         return 2
-    guestAgent = GuestAgent.FromEnvironment(environ)
+    guestAgent = GuestAgent(environ=environ)
     try:
         if (subCmd == 'ping'):
             pingCommand = {'execute': 'guest-ping'}
