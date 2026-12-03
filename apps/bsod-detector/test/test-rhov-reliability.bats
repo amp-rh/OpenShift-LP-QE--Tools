@@ -513,7 +513,7 @@ RunGuestAgent() { RunWithOCMock "${guestAgentEnvArr[@]}" "${REAL_PYTHON}" "${hos
   guestAgentEnvArr+=(BSOD_DET__DOM__NAME=custom-domain)
   EXIT_CODE=7 RunGuestAgent exec powershell.exe -NoProfile -Command fixture
   [ "${status}" -eq 7 ]; [ "${output}" = 'fixture out' ]
-  typeset execCall='-n fixture-ns --request-timeout=300s exec'
+  typeset execCall='-n fixture-ns exec'
   execCall+=' virt-launcher-fixture-vm-abcde -c compute --'
   execCall+=' virsh qemu-agent-command --timeout 300 fixture-ns_fixture-vm '
   [ "$(grep -c -F -- "${execCall}" "${OC_LOG}")" -eq 2 ]
@@ -641,7 +641,7 @@ EOF
   # The ping succeeds; the unmocked event watch then stops the watcher before it arms.
   [ "${status}" -eq 1 ]
   grep -qF 'event watcher exited before arming' "${BATS_TMPDIR}/evidence/fixture-watch-001/stage-errors.jsonl"
-  typeset pingCall='-n fixture-ns --request-timeout=10s exec launcher -c compute --'
+  typeset pingCall='-n fixture-ns exec launcher -c compute --'
   pingCall+=' virsh qemu-agent-command --timeout 10 fixture-ns_fixture-vm {"execute": "guest-ping"}'
   [ "$(grep -c 'qemu-agent-command' "${OC_LOG}")" -eq 1 ]; grep -qxF -- "${pingCall}" "${OC_LOG}"
   [ "$(<"${OC_ENV_LOG}")" = 'BSOD_DET__NS=fixture-ns BSOD_DET__POD__NAME=launcher BSOD_DET__VM__NAME=fixture-vm' ]
@@ -666,7 +666,7 @@ EOF
   # The mock never reports the NotMyFault size, so the trigger stops before the watcher and the crash command.
   [ "${status}" -eq 1 ]; [[ "${output}" == *'NotMyFault upload corrupted'* ]]
   [ "$(grep -c -F '"/crash"' "${OC_LOG}" || true)" -eq 0 ]
-  typeset agentCall='^-n fixture-ns --request-timeout=[0-9]+s exec virt-launcher-fixture-vm-meta -c compute -- '
+  typeset agentCall='^-n fixture-ns exec virt-launcher-fixture-vm-meta -c compute -- '
   agentCall+='virsh qemu-agent-command --timeout [0-9]+ fixture-ns_fixture-vm \{"execute": "guest-'
   [ "$(grep -c 'qemu-agent-command' "${OC_LOG}")" -ge 1 ]
   [ "$(grep 'qemu-agent-command' "${OC_LOG}" | grep -cvE "${agentCall}" || true)" -eq 0 ]

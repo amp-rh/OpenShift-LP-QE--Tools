@@ -258,7 +258,7 @@ class RawStdout(str):
 def SplitOC(argv):
     '''
     Split an `oc` argv into (verb, Namespace, container, operands), dropping
-    the `-n`, `-c` and `--request-timeout` flags that precede `--`.
+    the `-n` and `-c` flags that precede `--`.
     '''
     (verb, ns, container, operands) = ('', '', '', [])
     remaining = argv[1:]
@@ -271,9 +271,8 @@ def SplitOC(argv):
             (ns, remaining) = (remaining[0], remaining[1:])
         elif (token == '-c'):
             (container, remaining) = (remaining[0], remaining[1:])
-        elif not token.startswith('--request-timeout='):
-            if verb: operands.append(token)
-            else: verb = token
+        elif verb: operands.append(token)
+        else: verb = token
     return (verb, ns, container, operands)
 
 
@@ -723,7 +722,7 @@ class GuestAgentExitTests(unittest.TestCase):
         (status, stdout, _) = self.RunMain('ping', environ=explicitTarget)
         self.assertEqual((status, stdout), (0, '{}\n'))
         self.assertEqual(fakeOC.calls, [[
-            'oc', '-n', 'ns-a', '--request-timeout=10s',
+            'oc', '-n', 'ns-a',
             'exec', 'pod-a', '-c', 'compute', '--',
             'virsh', 'qemu-agent-command', '--timeout', '10', 'ns-a_vm-a',
             '{"execute": "guest-ping"}',

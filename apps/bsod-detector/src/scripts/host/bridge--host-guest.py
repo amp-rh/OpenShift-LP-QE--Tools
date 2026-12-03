@@ -111,15 +111,15 @@ class GuestAgent:
         '''
         Send one QMP command and return the reply's `return` payload.
 
-        The `timeout` bounds the oc request and the virsh wait (the subprocess
-        gets 5s more). Raises RuntimeError on a transport or virsh failure,
-        non-JSON output, or a JSON object without `return`.
+        The `timeout` bounds the virsh wait (the subprocess gets 5s more).
+        Raises RuntimeError on a transport or virsh failure, non-JSON output,
+        or a JSON object without `return`.
         '''
         processTimeout = timeout + 5
         try:
             completed = subprocess.run(
                 [
-                    'oc', '-n', self.ns, f'--request-timeout={timeout}s',
+                    'oc', '-n', self.ns,
                     'exec', self.podName, '-c', 'compute', '--',
                     'virsh', 'qemu-agent-command', '--timeout', str(timeout),
                     f'{self.ns}_{self.vmName}', json.dumps(qmpCommand),
