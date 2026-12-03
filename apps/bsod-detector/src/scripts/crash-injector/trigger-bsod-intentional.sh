@@ -80,9 +80,8 @@ mkdir "${outDir}" || Die "cannot create unique run directory ${outDir}"
 timeout --signal=TERM --kill-after=5 1800 "${hostDir}/preflight-rhov.sh" --ns "${ns}" --vm "${vm}" --out "${outDir}" --metadata "${metadataFile}" --run-id "${runId}" \
   --evidence-mount "${evidenceRoot}" --evidence-volume-kind "${evidenceKind}" --evidence-storage-id "${evidenceId}" \
   --snap-class "${snapClass}" --recovery-image "${recoveryImage}" --memory-dump-pvc "${memoryPvc}" --require-trigger
-# Extract launcher pod name and domain from preflight metadata for guest agent access
+# Extract launcher pod name from preflight metadata for guest agent access
 BSOD_DET__POD__NAME="$(jq -er .launcherPod "${metadataFile}")"; export BSOD_DET__POD__NAME
-BSOD_DET__DOM__NAME="$(jq -er .domain "${metadataFile}")"; export BSOD_DET__DOM__NAME
 
 # Phase 2b: Patch domain crash behavior so QEMU preserves the domain after BSOD (non-fatal).
 # Adds pvpanic device live (virtio panic port) so Win11 signals crash via pvpanic instead of

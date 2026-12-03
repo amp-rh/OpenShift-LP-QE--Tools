@@ -108,7 +108,7 @@ typeset dom=''; dom="$(jq -er .domain "${metadataFile}")"
 typeset node=''; node="$(jq -r .node "${metadataFile}")"
 diskTarget="$(jq -er .diskTarget "${metadataFile}")"; memoryPvc="$(jq -er .memoryDumpPvc "${metadataFile}")"
 [[ "$(jq -r .namespace "${metadataFile}")" == "${ns}" && "$(jq -r .vm "${metadataFile}")" == "${vm}" ]] || Die 'metadata target does not match watcher target'
-export BSOD_DET__NS="${ns}" BSOD_DET__VM__NAME="${vm}" BSOD_DET__POD__NAME="${pod}" BSOD_DET__DOM__NAME="${dom}"
+export BSOD_DET__NS="${ns}" BSOD_DET__VM__NAME="${vm}" BSOD_DET__POD__NAME="${pod}"
 
 mkdir -p "${outDir}"; chmod 0700 "${outDir}"
 stageErrors="${outDir}/stage-errors.jsonl"; : > "${stageErrors}"; chmod 0600 "${stageErrors}"

@@ -258,7 +258,7 @@ class RawStdout(str):
 def SplitOC(argv):
     '''
     Split an `oc` argv into (verb, Namespace, container, operands), dropping
-    the `-n`, `-c`, `-A` and `--request-timeout` flags that precede `--`.
+    the `-n`, `-c` and `--request-timeout` flags that precede `--`.
     '''
     (verb, ns, container, operands) = ('', '', '', [])
     remaining = argv[1:]
@@ -271,7 +271,7 @@ def SplitOC(argv):
             (ns, remaining) = (remaining[0], remaining[1:])
         elif (token == '-c'):
             (container, remaining) = (remaining[0], remaining[1:])
-        elif not (token.startswith('--request-timeout=') or (token == '-A')):
+        elif not token.startswith('--request-timeout='):
             if verb: operands.append(token)
             else: verb = token
     return (verb, ns, container, operands)
@@ -284,21 +284,19 @@ def FullWriteReply(arguments):
 
 class FakeOC:
     '''
-    Inert stand-in for the guest agent's subprocess.run: answers `oc get`
-    reads and qemu-agent-command calls from fixtures.
+    Inert stand-in for the guest agent's subprocess.run: answers
+    qemu-agent-command calls from fixtures.
 
     `replies` maps a QMP `execute` name to replies consumed in order (the last
     one repeats). A dict is the `return` payload, a callable builds it from
     the QMP `arguments`, a RawStdout is printed as is, another str is a failed
     virsh call with that stderr text, and an exception instance is raised.
-    An agent command outside the `compute` container and any other call
-    raise UnexpectedCall.
+    An agent command outside the `compute` container and any other call,
+    such as an `oc get` lookup, raise UnexpectedCall.
     '''
 
-    def __init__(self, pods=(), vmiRows=(), replies=None):
+    def __init__(self, replies=None):
         self.calls = []
-        self.pods = list(pods)
-        self.vmiRows = list(vmiRows)
         self.replies = {
             execute: list(queue)
             for (execute, queue) in (replies or {}).items()
@@ -307,13 +305,7 @@ class FakeOC:
     def Run(self, argv, **kwargs):
         '''Record `argv` and answer it like `oc` would, from fixtures only.'''
         self.calls.append(list(argv))
-        (verb, _, container, operands) = SplitOC(argv)
-        if ((verb == 'get') and (operands[:1] == ['pod'])):
-            podRefs = '\n'.join(f'pod/{podName}' for podName in self.pods)
-            return subprocess.CompletedProcess(argv, 0, podRefs, '')
-        if ((verb == 'get') and (operands[:1] == ['vmi'])):
-            vmiRows = '\n'.join(self.vmiRows)
-            return subprocess.CompletedProcess(argv, 0, vmiRows, '')
+        (verb, _, container, _) = SplitOC(argv)
         if ((verb == 'exec') and (container != 'compute')):
             raise UnexpectedCall(f'agent command outside compute: {argv}')
         qmpCommand = (json.loads(argv[-1]) if (verb == 'exec') else {})
@@ -332,14 +324,6 @@ class FakeOC:
             return subprocess.CompletedProcess(argv, 1, '', reply)
         stdout = json.dumps({'return': reply})
         return subprocess.CompletedProcess(argv, 0, stdout, '')
-
-    def Lookups(self):
-        '''Return [verb, Namespace, kind] per `oc get` target lookup.'''
-        return [
-            [verb, ns, operands[0]]
-            for (verb, ns, _, operands) in map(SplitOC, self.calls)
-            if (verb == 'get')
-        ]
 
     def AgentCalls(self):
         '''Return (namespace, pod, domain, execute) per agent command.'''
@@ -402,13 +386,19 @@ ambientTarget = types.MappingProxyType({
     'BSOD_DET__NS': 'ns-env',
     'BSOD_DET__VM__NAME': 'vm-env',
     'BSOD_DET__POD__NAME': 'pod-env',
-    'BSOD_DET__DOM__NAME': 'dom-env',
+})
+# GuestAgent field -> the os.environ key it falls back to.
+targetKeys = types.MappingProxyType({
+    'ns': 'BSOD_DET__NS',
+    'vmName': 'BSOD_DET__VM__NAME',
+    'podName': 'BSOD_DET__POD__NAME',
+})
+explicitFields = types.MappingProxyType({
+    'ns': 'ns-x',
+    'vmName': 'vm-x',
+    'podName': 'pod-x',
 })
 inertExe = r'C:\fixture\inert.exe'
-noVMIError = (
-    'bridge--host-guest: no VirtualMachineInstance found;'
-    ' set BSOD_DET__VM__NAME (and BSOD_DET__NS)\n'
-)
 companionUsage = (
     'The `psfile` expects --companion <local> <guest-path> '
     'entries followed by -- and PowerShell args.'
@@ -512,31 +502,22 @@ class GuestAgentExitTests(unittest.TestCase):
             status = self.module.Main(argv)
         return (status, stdout.getvalue(), stderr.getvalue())
 
-    def Resolve(self, *, environ=None, **target):
-        '''
-        Resolve the target of a new GuestAgent built from the `target`
-        keywords while `environ` is added to os.environ; omitted fields come
-        from `environ` only, as setUp() cleared the BSOD_* keys.
-        '''
-        with mock.patch.dict(os.environ, (environ or {})):
-            return self.module.GuestAgent(**target).ResolveTarget()
-
     def test_Main_ExecPropagatesNonzeroGuestExit(self):
         result = {'exitcode': 7, 'stdout': 'out', 'stderr': 'err'}
         self.PatchAgent('GuestExec', return_value=result)
-        outcome = self.RunMain('exec', 'fixture.exe')
+        outcome = self.RunMain('exec', 'fixture.exe', environ=explicitTarget)
         self.assertEqual(outcome, (7, 'out\n', 'err\n'))
 
     def test_Main_ExecCrashPropagatesImmediateGuestExit(self):
         exited = {'exited': True, 'exitcode': 9, 'err-data': B64('failed')}
-        environ = {'BSOD_TRIGGER_CONFIRM_TIMEOUT': '2'}
+        environ = dict(explicitTarget, BSOD_TRIGGER_CONFIRM_TIMEOUT='2')
         self.PatchAgent('SendCommand', side_effect=[{'pid': 42}, exited])
         outcome = self.RunMain('exec-crash', 'fixture.exe', environ=environ)
         self.assertEqual(outcome, (9, '', 'failed\n'))
 
     def test_Main_ExecCrashConfirmedLaunchThenDisconnectSucceeds(self):
         replies = [{'pid': 42}, RuntimeError('transport lost')]
-        environ = {'BSOD_TRIGGER_CONFIRM_TIMEOUT': '2'}
+        environ = dict(explicitTarget, BSOD_TRIGGER_CONFIRM_TIMEOUT='2')
         self.PatchAgent('SendCommand', side_effect=replies)
         (status, stdout, _) = self.RunMain(
             'exec-crash',
@@ -607,14 +588,33 @@ class GuestAgentExitTests(unittest.TestCase):
         expected = ['guest-exec'] + (['guest-exec-status'] * 3)
         self.assertEqual(fakeOC.ExecuteNames(), expected)
 
-    def test_Main_ExecCrashUnresolvableTargetFailsBeforeLaunch(self):
-        fakeOC = self.UseOC(FakeOC(vmiRows=[]))
-        outcome = self.RunMain('exec-crash', inertExe)
-        self.assertEqual(outcome, (1, '', noVMIError))
-        self.assertEqual(fakeOC.AgentCalls(), [])
+    def test_Main_EachMissingTargetKeyRaisesKeyErrorBeforeAnyOCCall(self):
+        # setUp() blocks subprocess with UnexpectedCall, which KeyError
+        # assertions would not absorb.
+        for missingKey in explicitTarget:
+            environ = {
+                key: value
+                for (key, value) in explicitTarget.items()
+                if (key != missingKey)
+            }
+            for cliArgs in (['ping'], ['exec-crash', inertExe]):
+                with self.subTest(missingKey=missingKey, cliArgs=cliArgs):
+                    with self.assertRaises(KeyError) as raised:
+                        self.RunMain(*cliArgs, environ=environ)
+                    self.assertEqual(raised.exception.args, (missingKey,))
+        # The Namespace is read first, and a domain name supplies nothing.
+        domainOnly = {
+            'BSOD_DET__POD__NAME': 'pod-a',
+            'BSOD_DET__DOM__NAME': 'ns-a_vm-a',
+        }
+        for environ in ({}, domainOnly):
+            with self.subTest(environ=environ):
+                with self.assertRaises(KeyError) as raised:
+                    self.RunMain('ping', environ=environ)
+                self.assertEqual(raised.exception.args, ('BSOD_DET__NS',))
 
     def test_Main_ExecCrashInvalidConfirmTimeoutNeverLaunches(self):
-        environ = {'BSOD_TRIGGER_CONFIRM_TIMEOUT': 'soon'}
+        environ = dict(explicitTarget, BSOD_TRIGGER_CONFIRM_TIMEOUT='soon')
         sendCommand = self.PatchAgent('SendCommand')
         with self.assertRaises(ValueError):
             self.RunMain('exec-crash', inertExe, environ=environ)
@@ -625,7 +625,8 @@ class GuestAgentExitTests(unittest.TestCase):
             'GuestExecCrash',
             return_value={'exitcode': 0},
         )
-        self.assertEqual(self.RunMain('exec-crash', inertExe), (0, '', ''))
+        outcome = self.RunMain('exec-crash', inertExe, environ=explicitTarget)
+        self.assertEqual(outcome, (0, '', ''))
         guestExecCrash.assert_called_once_with(inertExe, [], pollTimeout=45)
 
     def test_SendCommand_TransportFailuresBecomeRuntimeError(self):
@@ -669,6 +670,8 @@ class GuestAgentExitTests(unittest.TestCase):
         )
 
     def test_Main_UsageErrorsAndUnknownCommandsNeverCallOC(self):
+        # A missing subcommand or argument is reported before the target
+        # settings are read; setUp() cleared them.
         (status, stdout, _) = self.RunMain()
         self.assertEqual((status, stdout), (2, f'{self.module.__doc__}\n'))
         for usage in (
@@ -680,31 +683,39 @@ class GuestAgentExitTests(unittest.TestCase):
         ):
             self.assertIn(f'bridge--host-guest.py {usage}', stdout)
         putUsage = 'put requires a local path and a guest path\n'
+        for (cliArgs, expectedStderr) in (
+            (['exec'], 'exec requires a program\n'),
+            (['exec-crash'], 'exec-crash requires a program\n'),
+            (['psfile'], 'psfile requires a local PowerShell file\n'),
+            (['put'], putUsage),
+            (['put', 'local-only'], putUsage),
+        ):
+            with self.subTest(cliArgs=cliArgs):
+                outcome = self.RunMain(*cliArgs)
+                self.assertEqual(outcome, (2, '', expectedStderr))
+        # Unknown commands and malformed psfile companions are reported only
+        # after GuestAgent() has read the target settings.
         malformedPSfile = ['psfile', 'script.ps1', '--companion', 'local.json']
         for (cliArgs, expectedStdout, expectedStderr) in (
             (['get', r'C:\remote', 'local'], 'unknown cmd get\n', ''),
             (['exec-nowait', 'fixture.exe'], 'unknown cmd exec-nowait\n', ''),
             (['bogus'], 'unknown cmd bogus\n', ''),
-            (['exec'], '', 'exec requires a program\n'),
-            (['exec-crash'], '', 'exec-crash requires a program\n'),
-            (['psfile'], '', 'psfile requires a local PowerShell file\n'),
-            (['put'], '', putUsage),
-            (['put', 'local-only'], '', putUsage),
             (malformedPSfile, '', f'{companionUsage}\n'),
         ):
             with self.subTest(cliArgs=cliArgs):
-                outcome = self.RunMain(*cliArgs)
+                outcome = self.RunMain(*cliArgs, environ=explicitTarget)
                 self.assertEqual(outcome, (2, expectedStdout, expectedStderr))
+                with self.assertRaises(KeyError):
+                    self.RunMain(*cliArgs)
 
-    def test_ResolveTarget_ExplicitTargetNeedsNoLookups(self):
+    def test_SendCommand_DerivesDomainAndIgnoresDomNameSetting(self):
         fakeOC = self.UseOC(FakeOC(replies={'guest-ping': [{}]}))
         environ = dict(explicitTarget, BSOD_DET__DOM__NAME='custom-domain')
         (status, stdout, _) = self.RunMain('ping', environ=environ)
         self.assertEqual((status, stdout), (0, '{}\n'))
-        self.assertEqual(fakeOC.Lookups(), [])
         self.assertEqual(
             fakeOC.AgentCalls(),
-            [('ns-a', 'pod-a', 'custom-domain', 'guest-ping')],
+            [('ns-a', 'pod-a', 'ns-a_vm-a', 'guest-ping')],
         )
 
     def test_SendCommand_ExecSelectsComputeContainerBeforeCommand(self):
@@ -718,208 +729,93 @@ class GuestAgentExitTests(unittest.TestCase):
             '{"execute": "guest-ping"}',
         ]])
 
-    def test_ResolveTarget_ResolvesOncePerInstance(self):
-        podA = 'virt-launcher-vm-a-abcde'
-        fakeOC = self.UseOC(FakeOC(
-            pods=['virt-launcher-vm-a2-xyz', podA],
-            replies={'guest-ping': [{}]},
-        ))
-        guestAgent = self.module.GuestAgent(ns='ns-a', vmName='vm-a')
-        guestAgent.SendCommand({'execute': 'guest-ping'})
-        guestAgent.SendCommand({'execute': 'guest-ping'})
-        self.assertEqual(fakeOC.Lookups(), [['get', 'ns-a', 'pod']])
-        agentCall = ('ns-a', podA, 'ns-a_vm-a', 'guest-ping')
+    def test_GuestAgent_ReadsOSEnvironOnlyAtConstruction(self):
+        fakeOC = self.UseOC(FakeOC(replies={'guest-ping': [{}]}))
+        pingCommand = {'execute': 'guest-ping'}
+        self.SetAmbientEnviron(explicitTarget)
+        guestAgent = self.module.GuestAgent()
+        # Later settings, or none, do not move the instance.
+        for environ in (ambientTarget, {}):
+            self.SetAmbientEnviron(environ)
+            guestAgent.SendCommand(pingCommand)
+        # FakeOC raises on any other call, such as a lookup.
+        agentCall = ('ns-a', 'pod-a', 'ns-a_vm-a', 'guest-ping')
+        self.assertEqual(fakeOC.AgentCalls(), [agentCall, agentCall])
+        # A missing key fails at construction, before any agent command.
+        with self.assertRaises(KeyError):
+            self.module.GuestAgent()
         self.assertEqual(fakeOC.AgentCalls(), [agentCall, agentCall])
 
-    def test_ResolveTarget_InstancesAndInvocationsDoNotShareTargetState(self):
-        podA = 'virt-launcher-vm-a-abcde'
-        podB = 'virt-launcher-vm-b-fghij'
-        fakeOC = self.UseOC(FakeOC(
-            pods=[podA, podB],
-            replies={'guest-ping': [{}]},
-        ))
-        agentA = self.module.GuestAgent(ns='ns-a', vmName='vm-a')
-        agentB = self.module.GuestAgent(ns='ns-b', vmName='vm-b')
-        self.assertEqual(agentA.ResolveTarget().podName, podA)
-        self.assertEqual(agentB.ResolveTarget().podName, podB)
-        self.assertEqual(
-            agentA.ResolveTarget(),
-            ('ns-a', 'vm-a', podA, 'ns-a_vm-a'),
-        )
-        for (namespace, vmName) in (('ns-a', 'vm-a'), ('ns-b', 'vm-b')):
+    def test_GuestAgent_InstancesAndInvocationsDoNotShareTargetState(self):
+        fakeOC = self.UseOC(FakeOC(replies={'guest-ping': [{}]}))
+        pingCommand = {'execute': 'guest-ping'}
+        agentA = self.module.GuestAgent('ns-a', 'vm-a', 'pod-a')
+        agentB = self.module.GuestAgent('ns-b', 'vm-b', 'pod-b')
+        for guestAgent in (agentA, agentB, agentA):
+            guestAgent.SendCommand(pingCommand)
+        for (ns, vmName, podName) in (
+            ('ns-a', 'vm-a', 'pod-a'),
+            ('ns-b', 'vm-b', 'pod-b'),
+        ):
             environ = {
-                'BSOD_DET__NS': namespace,
+                'BSOD_DET__NS': ns,
                 'BSOD_DET__VM__NAME': vmName,
+                'BSOD_DET__POD__NAME': podName,
             }
             (status, stdout, _) = self.RunMain('ping', environ=environ)
             self.assertEqual((status, stdout), (0, '{}\n'))
+        targetA = ('ns-a', 'pod-a', 'ns-a_vm-a')
+        targetB = ('ns-b', 'pod-b', 'ns-b_vm-b')
         self.assertEqual(
             [agentCall[:3] for agentCall in fakeOC.AgentCalls()],
-            [('ns-a', podA, 'ns-a_vm-a'), ('ns-b', podB, 'ns-b_vm-b')],
+            [targetA, targetB, targetA, targetA, targetB],
         )
 
-    def test_GuestAgent_OnlyOmittedFieldsFallBackToEnvironment(self):
+    def test_GuestAgent_TruthyArgumentsWinOthersReadEnvironment(self):
         self.SetAmbientEnviron(ambientTarget)
-        fromEnv = ('ns-env', 'vm-env', 'pod-env', 'dom-env')
-        explicitFields = {
-            'ns': 'ns-x',
-            'vmName': 'vm-x',
-            'podName': 'pod-x',
-            'domName': 'dom-x',
-        }
+        fromEnv = ('ns-env', 'vm-env', 'pod-env')
         for (kwargs, expected) in (
             ({}, fromEnv),
-            ({'ns': None, 'domName': None}, fromEnv),
-            ({'ns': 'foo'}, ('foo', 'vm-env', 'pod-env', 'dom-env')),
-            ({'ns': '', 'podName': ''}, ('', 'vm-env', '', 'dom-env')),
-            (explicitFields, ('ns-x', 'vm-x', 'pod-x', 'dom-x')),
+            ({'ns': None, 'vmName': '', 'podName': None}, fromEnv),
+            ({'ns': 'foo'}, ('foo', 'vm-env', 'pod-env')),
+            ({'podName': 'pod-x'}, ('ns-env', 'vm-env', 'pod-x')),
+            (explicitFields, ('ns-x', 'vm-x', 'pod-x')),
         ):
             with self.subTest(kwargs=kwargs):
                 guestAgent = self.module.GuestAgent(**kwargs)
-                fields = (
-                    guestAgent.ns,
-                    guestAgent.vmName,
-                    guestAgent.podName,
-                    guestAgent.domName,
-                )
-                self.assertEqual(fields, expected)
-                # Construction never resolves the target (setUp() blocks
-                # every subprocess call).
-                self.assertIsNone(guestAgent.target)
-
-    def test_GuestAgent_ReadsOSEnvironAtConstructionNotResolution(self):
-        fakeOC = self.UseOC(FakeOC())
-        guestAgent = self.module.GuestAgent()
-        self.SetAmbientEnviron(ambientTarget)
-        self.assertEqual(self.module.GuestAgent().ns, 'ns-env')
-        self.assertEqual(guestAgent.ns, '')
-        self.assertEqual(fakeOC.calls, [])
-        # The instance keeps its construction-time (empty) target, so it
-        # falls back to cluster-wide discovery instead of the later values.
-        with self.assertRaisesRegex(
-            self.module.TargetError,
-            'no VirtualMachineInstance found',
-        ):
-            guestAgent.ResolveTarget()
-        self.assertEqual(fakeOC.Lookups(), [['get', '', 'vmi']])
-        self.assertIn('-A', fakeOC.calls[0])
-
-    def test_ResolveTarget_PartialInputKeepsExistingPrecedence(self):
-        podD = 'virt-launcher-vm-d-abcde'
-        podA = 'virt-launcher-vm-a-abcde'
-        fakeOC = self.UseOC(FakeOC(pods=[podD, podA]))
-        # Pins existing precedence, not a consistency check: an explicit
-        # Namespace beats the environment domain's, which still supplies the
-        # VM and is kept as is.
-        domainOnly = {'BSOD_DET__DOM__NAME': 'ns-d_vm-d'}
-        self.assertEqual(
-            self.Resolve(ns='foo', environ=domainOnly),
-            ('foo', 'vm-d', podD, 'ns-d_vm-d'),
-        )
-        self.assertEqual(fakeOC.Lookups(), [['get', 'foo', 'pod']])
-        fakeOC.calls.clear()
-        # An explicit blank Namespace ignores BSOD_DET__NS and is derived
-        # from the domain like an unset one.
-        self.assertEqual(
-            self.Resolve(
-                ns='',
-                podName='pod-x',
-                environ=dict(domainOnly, BSOD_DET__NS='ns-env'),
-            ),
-            ('ns-d', 'vm-d', 'pod-x', 'ns-d_vm-d'),
-        )
-        self.assertEqual(fakeOC.calls, [])
-        # An explicit Pod needs no lookup; an explicit blank Pod is looked up
-        # instead of taken from the environment.
-        self.assertEqual(
-            self.Resolve(podName='pod-x', environ=explicitTarget),
-            ('ns-a', 'vm-a', 'pod-x', 'ns-a_vm-a'),
-        )
-        self.assertEqual(fakeOC.calls, [])
-        self.assertEqual(
-            self.Resolve(podName='', environ=explicitTarget),
-            ('ns-a', 'vm-a', podA, 'ns-a_vm-a'),
-        )
-        self.assertEqual(fakeOC.Lookups(), [['get', 'ns-a', 'pod']])
-
-    def test_ResolveTarget_DerivationRules(self):
-        podV = 'virt-launcher-vm-v-abcde'
-        fakeOC = self.UseOC(FakeOC(pods=[podV], vmiRows=['ns-v vm-v']))
-        targetError = self.module.TargetError
-        self.assertEqual(
-            self.Resolve(podName='pod-d', domName='ns-d_vm-d'),
-            ('ns-d', 'vm-d', 'pod-d', 'ns-d_vm-d'),
-        )
-        self.assertEqual(fakeOC.calls, [])
-        with self.assertRaises(targetError) as raised:
-            self.Resolve(vmName='vm-v')
-        self.assertEqual(str(raised.exception), (
-            'Namespace unknown; set BSOD_DET__NS '
-            '(or BSOD_DET__DOM__NAME=<ns>_<vm>).'
-        ))
-        self.assertEqual(fakeOC.calls, [])
-        self.assertEqual(self.Resolve(), ('ns-v', 'vm-v', podV, 'ns-v_vm-v'))
-        self.assertIn('-A', fakeOC.calls[0])
-        fakeOC.calls.clear()
-        self.assertEqual(
-            self.Resolve(ns='ns-v'),
-            ('ns-v', 'vm-v', podV, 'ns-v_vm-v'),
-        )
-        self.assertEqual(fakeOC.calls[0][2:6], ['get', 'vmi', '-n', 'ns-v'])
-        # A domain name without '_' is used as is and names neither part.
-        self.assertEqual(
-            self.Resolve(domName='custom-domain'),
-            ('ns-v', 'vm-v', podV, 'custom-domain'),
-        )
-        fakeOC.vmiRows = ['ns-v vm-v', 'ns-w vm-w']
-        with self.assertRaises(targetError) as raised:
-            self.Resolve()
-        self.assertEqual(str(raised.exception), (
-            'multiple VMs found -- set BSOD_DET__VM__NAME'
-            ' (and BSOD_DET__NS):\n  ns-v vm-v\n  ns-w vm-w'
-        ))
-        with self.assertRaises(targetError) as raised:
-            self.Resolve(ns='ns-v', vmName='vm-z')
-        self.assertEqual(
-            str(raised.exception),
-            'No running virt-launcher pod for VM `vm-z` in ns `ns-v`.',
-        )
-
-    def test_ResolveTarget_VMIQueryPutsScopeAfterResourceType(self):
-        podV = 'virt-launcher-vm-v-abcde'
-        vmiFormat = (
-            'jsonpath={range .items[*]}'
-            '{.metadata.namespace} {.metadata.name}{"\\n"}{end}'
-        )
-        targetError = self.module.TargetError
-        for (target, vmiScope) in (
-            ({}, ['-A']),
-            ({'ns': 'ns-v'}, ['-n', 'ns-v']),
-        ):
-            vmiQuery = [
-                'oc', '--request-timeout=20s',
-                'get', 'vmi', *vmiScope, '-o', vmiFormat,
-            ]
-            with self.subTest(vmiScope=vmiScope):
-                fakeOC = self.UseOC(FakeOC(pods=[podV]))
-                for (vmiRows, failure) in (
-                    ([], 'no VirtualMachineInstance found'),
-                    (['ns-v vm-v', 'ns-v vm-w'], 'multiple VMs found'),
-                ):
-                    fakeOC.vmiRows = vmiRows
-                    with self.assertRaisesRegex(targetError, failure):
-                        self.Resolve(**target)
-                fakeOC.vmiRows = ['ns-v vm-v']
                 self.assertEqual(
-                    self.Resolve(**target),
-                    ('ns-v', 'vm-v', podV, 'ns-v_vm-v'),
+                    (guestAgent.ns, guestAgent.vmName, guestAgent.podName),
+                    expected,
                 )
-                self.assertEqual(fakeOC.calls, [vmiQuery] * 3 + [[
-                    'oc', '--request-timeout=20s',
-                    'get', '-n', 'ns-v', 'pod', '-o', 'name',
-                ]])
+        # Truthy arguments need no setting (construction never calls
+        # subprocess: setUp() blocks it), and `domName` is not a parameter.
+        self.SetAmbientEnviron({})
+        guestAgent = self.module.GuestAgent(**explicitFields)
+        self.assertEqual(vars(guestAgent), dict(explicitFields))
+        with self.assertRaises(TypeError):
+            self.module.GuestAgent(**explicitFields, domName='dom-x')
+
+    def test_GuestAgent_EachUnsuppliedFieldRaisesKeyErrorForItsKey(self):
+        # setUp() cleared every BSOD_* key; each case leaves one field to the
+        # environment by omitting it or passing None or ''.
+        for (field, key) in targetKeys.items():
+            others = {
+                name: value
+                for (name, value) in explicitFields.items()
+                if (name != field)
+            }
+            for kwargs in (
+                others,
+                {**others, field: None},
+                {**others, field: ''},
+            ):
+                with self.subTest(kwargs=kwargs):
+                    with self.assertRaises(KeyError) as raised:
+                        self.module.GuestAgent(**kwargs)
+                    self.assertEqual(raised.exception.args, (key,))
 
     def test_GuestExec_StatusErrorsRetryUntilTheLastTenSeconds(self):
+        self.SetAmbientEnviron(explicitTarget)
         guestAgent = self.module.GuestAgent()
         exited = {'exited': True, 'exitcode': 0, 'out-data': B64('ok')}
         replies = [{'pid': 5}, RuntimeError('blip'), {'exited': False}, exited]
@@ -955,6 +851,7 @@ class GuestAgentExitTests(unittest.TestCase):
     def test_GuestExec_DefaultPollWindowIs600Seconds(self):
         replies = [{'pid': 8}] + ([{'exited': False}] * 200)
         self.PatchAgent('SendCommand', side_effect=replies)
+        self.SetAmbientEnviron(explicitTarget)
         result = self.module.GuestAgent().GuestExec('fixture.exe', [])
         self.assertEqual(result['message'], 'waited 600s without exit')
         self.assertEqual(self.clock.now, 1600.0)
@@ -1052,6 +949,7 @@ class GuestAgentExitTests(unittest.TestCase):
         fileSize = (50 * 1024 * 1024) + 1
         self.PatchOpen(bytes(fileSize))
         sendCommand = self.PatchAgent('SendCommand', return_value=1000)
+        self.SetAmbientEnviron(explicitTarget)
         guestAgent = self.module.GuestAgent()
         with self.CaptureOutput() as (_, stderr):
             uploaded = guestAgent.GuestPut('big.bin', r'C:\Temp\big.bin')
@@ -1079,6 +977,7 @@ class GuestAgentExitTests(unittest.TestCase):
             dataGuest,
             '--',
             '-VerifyOnly',
+            environ=explicitTarget,
         )
         self.assertEqual(status, 0)
         self.assertEqual(agent.mock_calls, [
@@ -1148,7 +1047,6 @@ class GuestAgentExitTests(unittest.TestCase):
             for value in namespace.values()
             if inspect.isfunction(value)
         ]
-        callables += [module.GuestTarget]
         for annotated in callables:
             with self.subTest(callable=annotated.__qualname__):
                 typing.get_type_hints(annotated, vars(module))

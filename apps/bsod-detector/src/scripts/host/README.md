@@ -48,7 +48,7 @@ These scripts manage the full BSOD detection and artifact extraction pipeline or
 
 **Phase 1 — Preflight** (`preflight-rhov.sh`)
 - Runs all 10 preflight checks (see preflight-rhov.sh section)
-- Exports `BSOD_DET__POD__NAME` and `BSOD_DET__DOM__NAME` from metadata
+- Exports `BSOD_DET__POD__NAME` from metadata; the bridge reads it with the required `BSOD_DET__NS` and `BSOD_DET__VM__NAME`
 
 **Phase 2 — Guest cleanup**
 - Removes `C:\Windows\MEMORY.DMP` and `C:\Windows\Minidump\*.dmp` via `bridge--host-guest.py`
@@ -313,19 +313,20 @@ guest-fs--crash-info--<partition>.tgz  (archive members: Windows/System32/winevt
 ```
 bridge--host-guest.py <cmd>
   → oc exec virt-launcher-pod -c compute
-    → virsh qemu-agent-command <domain> '<QMP JSON>'
+    → virsh qemu-agent-command <ns>_<vm> '<QMP JSON>'
       → qemu-guest-agent (Windows)
         → PowerShell / program execution
 ```
 
-**Environment Variables** (read when each invocation creates its `GuestAgent`, never at import time):
+**Environment Variables** (all required and set to the actual target; read when each invocation creates its `GuestAgent`, never at import time):
 
 | Variable | Purpose |
 |---|---|
 | `BSOD_DET__VM__NAME` | Target VM name |
 | `BSOD_DET__NS` | Kubernetes namespace |
-| `BSOD_DET__POD__NAME` | Virt-launcher pod (auto-resolved if unset) |
-| `BSOD_DET__DOM__NAME` | Libvirt domain name (auto-derived as `<ns>_<vm>`) |
+| `BSOD_DET__POD__NAME` | Running virt-launcher pod of the VM (not looked up) |
+
+A missing variable raises `KeyError` (CLI: exit 1 with a traceback); nothing is discovered. The libvirt domain is always `<ns>_<vm>`.
 
 **Subcommands**:
 - `ping` — QGA liveness check
@@ -600,9 +601,6 @@ Output, when its stage succeeds: `guest-fs--crash-info--<partition>.tgz`. It may
 
 | Function | Purpose |
 |----------|---------|
-| `_oc()` | Execute OpenShift CLI command, return stdout or empty string |
-| `_resolve_pod()` | Find virt-launcher pod for a given VM in namespace |
-| `resolve_target()` | Auto-detect and populate NS, VM, POD, DOM from cluster; re-reads environment variables |
 | `agent()` | Send QEMU agent command via virsh; return response payload JSON |
 | `guest_exec()` | Execute program in guest; optionally wait for completion |
 | `guest_exec_crash()` | Execute crash program; handle disconnect as success |
@@ -625,17 +623,18 @@ Output, when its stage succeeds: `guest-fs--crash-info--<partition>.tgz`. It may
 
 #### Environment Variables
 
-- `BSOD_DET__VM__NAME`: Target VM name
-- `BSOD_DET__NS`: Kubernetes namespace
-- `BSOD_DET__POD__NAME`: Virt-launcher pod (auto-resolved)
-- `BSOD_DET__DOM__NAME`: Libvirt domain (derived as `<ns>_<vm>` if unset)
+- `BSOD_DET__VM__NAME`: Target VM name (required)
+- `BSOD_DET__NS`: Kubernetes namespace (required)
+- `BSOD_DET__POD__NAME`: Running virt-launcher pod (required; not looked up)
+
+A missing variable raises `KeyError` (CLI: exit 1 with a traceback); nothing is discovered. The libvirt domain is always `<ns>_<vm>`.
 
 #### Communication Path
 
 ```
 bridge--host-guest.py <cmd>
   → oc exec virt-launcher-pod -c compute
-    → virsh qemu-agent-command <domain> '<QMP JSON>'
+    → virsh qemu-agent-command <ns>_<vm> '<QMP JSON>'
       → qemu-guest-agent (Windows)
         → PowerShell / program execution
 ```

@@ -134,7 +134,9 @@ cat $run/evidence-summary.json | jq '{ok,stageErrors,missingRequiredArtifactType
 Before running the pipeline:
 
 1. **VM Running**: `oc get vmi win2022-vm-hjoshi1 -n windows-bsod` shows `Running`
-2. **QGA healthy**: `python3 bridge--host-guest.py ping` returns `{}`
+2. **QGA healthy**: with `BSOD_DET__NS`, `BSOD_DET__VM__NAME` and `BSOD_DET__POD__NAME` set to the VM's namespace, name and running
+   virt-launcher pod (all required; `oc get pod -n windows-bsod -l kubevirt.io/vm=win2022-vm-hjoshi1 --field-selector=status.phase=Running`
+   lists it), `python3 bridge--host-guest.py ping` returns `{}`
 3. **Crash dump configured** (golden image settings — requires one prior reboot):
    - `CrashDumpEnabled=7` (Automatic)
    - `AutoReboot=0`

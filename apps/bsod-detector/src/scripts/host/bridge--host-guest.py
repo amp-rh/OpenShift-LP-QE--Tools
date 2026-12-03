@@ -5,7 +5,7 @@ qemu-guest-agent.
 
 Every agent command runs in the virt-launcher Pod's compute container as
     oc -n <ns> exec <virt-launcher-pod> -c compute -- \\
-        virsh qemu-agent-command <domain> '<qmp-json>'
+        virsh qemu-agent-command <ns>_<vm> '<qmp-json>'
 so no SSH, guest network access or guest credentials are needed; guest-exec
 runs with the agent service's privileges (`nt authority\\system` on Windows).
 
@@ -24,14 +24,11 @@ USAGE
         Upload a PowerShell script to C:\\Windows\\Temp and run it.
 
 TARGET
-    BSOD_DET__NS, BSOD_DET__VM__NAME, BSOD_DET__POD__NAME, BSOD_DET__DOM__NAME
-        Explicit values win. A missing Namespace or VM is taken from a
-        '<ns>_<vm>' domain name; a still-missing VM is discovered only if
-        exactly one VirtualMachineInstance exists (in the Namespace, if
-        known, else cluster-wide). The domain defaults to '<ns>_<vm>'; the
-        virt-launcher Pod is looked up by its 'virt-launcher-<vm>-' prefix.
-        The target is resolved once per invocation, on the first agent
-        command.
+    BSOD_DET__NS, BSOD_DET__VM__NAME, BSOD_DET__POD__NAME
+        All three must be set to the actual target: its Namespace,
+        VirtualMachine name and running virt-launcher Pod. A missing one
+        raises KeyError; nothing is discovered or looked up. The libvirt
+        domain is always '<ns>_<vm>'.
 
 ENVIRONMENT
     BSOD_TRIGGER_CONFIRM_TIMEOUT
@@ -40,8 +37,10 @@ ENVIRONMENT
 EXIT STATUS
     exec, exec-crash and psfile exit with the low 8 bits of the guest exit
     code (256 becomes 0). Otherwise: 0 success (exec-crash: the expected agent
-    loss), 1 error (e.g. unresolvable target, agent or transport failure),
-    2 usage or unknown command, 124 not exited in time, 125 no exit code.
+    loss), 1 error (e.g. missing target setting, agent or transport failure),
+    2 usage or unknown command (other than a missing subcommand or argument,
+    only reported once the TARGET settings are set), 124 not exited in time,
+    125 no exit code.
 '''
 import base64
 import json
@@ -49,54 +48,7 @@ import os
 import subprocess
 import sys
 import time
-from typing import Any, NamedTuple, Optional
-
-
-class TargetError(Exception):
-    '''
-    The guest target cannot be identified unambiguously.
-
-    Not a RuntimeError on purpose: exec polling treats RuntimeError as a
-    transient (exec) or crash-signalling (exec-crash) agent failure, which a
-    configuration error must never be.
-    '''
-
-
-class GuestTarget(NamedTuple):
-    '''Resolved Namespace, VM, virt-launcher Pod and libvirt domain.'''
-    ns: str
-    vmName: str
-    podName: str
-    domName: str
-
-
-def RunOC(args: list[str]) -> str:
-    '''
-    Run a bounded `oc` read; return its stripped stdout, or `''` on any failure
-    (missing client, timeout, error).
-    '''
-    try:
-        completed = subprocess.run(
-            ['oc', '--request-timeout=20s', *args],
-            capture_output=True,
-            timeout=25,
-            check=False,
-            text=True,
-        )
-    except (OSError, subprocess.TimeoutExpired): return ''
-    return (completed.stdout.strip() if (completed.returncode == 0) else '')
-
-
-def FindLauncherPod(ns: str, vmName: str) -> str:
-    '''
-    Return the Namespace's first `'virt-launcher-<vmName>-*'` Pod, or `''`.
-    '''
-    podPrefix = f'virt-launcher-{vmName}-'
-    podRefs = RunOC(['get', '-n', ns, 'pod', '-o', 'name']).splitlines()
-    for podRef in podRefs:
-        podName = podRef.split('/', 1)[-1]
-        if podName.startswith(podPrefix): return podName
-    return ''
+from typing import Any, Optional
 
 
 def Log(message: str) -> None:
@@ -129,9 +81,8 @@ class GuestAgent:
     '''
     The `qemu-guest-agent` client for one guest.
 
-    The target (including the virt-launcher Pod lookup) is resolved lazily by
-    the first agent command and cached on this instance only; create a new
-    instance to address a different guest.
+    The target is fixed at construction and kept on this instance only;
+    create a new instance to address a different guest.
     '''
 
     def __init__(
@@ -139,93 +90,18 @@ class GuestAgent:
         ns: Optional[str] = None,
         vmName: Optional[str] = None,
         podName: Optional[str] = None,
-        domName: Optional[str] = None,
     ) -> None:
         '''
-        Take each target field from its argument; only an omitted (None)
-        field falls back to its BSOD_DET__* key in `os.environ`, read here,
-        not when the target resolves.
+        Take each target field from its argument if truthy, else from its
+        BSOD_DET__* key in `os.environ`, read here (see TARGET in the module
+        docstring).
 
-        ResolveTarget derives or looks up an explicit `''` like an unset
-        field, but uses a non-empty Pod or domain as is, even one that came
-        from the environment for an overridden `ns` or `vmName`; pass
-        `podName=''` and `domName=''` to force their lookup and derivation.
+        Raises KeyError for the first such key that is not set; an omitted,
+        None or `''` argument needs its key.
         '''
-        if (ns is None):
-            ns = os.environ.get('BSOD_DET__NS', '')
-        if (vmName is None):
-            vmName = os.environ.get('BSOD_DET__VM__NAME', '')
-        if (podName is None):
-            podName = os.environ.get('BSOD_DET__POD__NAME', '')
-        if (domName is None):
-            domName = os.environ.get('BSOD_DET__DOM__NAME', '')
-        self.ns = ns
-        self.vmName = vmName
-        self.podName = podName
-        self.domName = domName
-        self.target: Optional[GuestTarget] = None
-
-    def ResolveTarget(self) -> GuestTarget:
-        '''
-        Return the guest target, resolving it on first use (rules: see TARGET
-        in the module docstring).
-
-        Only a fully resolved target is cached. Raises TargetError if no
-        unambiguous VM, ns or virt-launcher Pod is found.
-        '''
-        if (self.target is not None): return self.target
-        ns = self.ns
-        vmName = self.vmName
-
-        # Kubernetes names never contain '_', so the domain splits
-        # unambiguously.
-        if (('_' in self.domName) and not (ns and vmName)):
-            (domainNamespace, domainVM) = self.domName.split('_', 1)
-            ns = (ns or domainNamespace)
-            vmName = (vmName or domainVM)
-
-        if not vmName:
-            vmiScope = (['-n', ns] if ns else ['-A'])
-            vmiFormat = (
-                'jsonpath={range .items[*]}'
-                '{.metadata.namespace} {.metadata.name}{"\\n"}{end}'
-            )
-            vmiRows = RunOC(
-                ['get', 'vmi', *vmiScope, '-o', vmiFormat]
-            ).splitlines()
-            if not vmiRows:
-                raise TargetError(
-                    'no VirtualMachineInstance found; set BSOD_DET__VM__NAME '
-                    '(and BSOD_DET__NS)'
-                )
-            if (len(vmiRows) > 1):
-                vmiList = '\n  '.join(vmiRows)
-                raise TargetError(
-                    'multiple VMs found -- set BSOD_DET__VM__NAME '
-                    f'(and BSOD_DET__NS):\n  {vmiList}'
-                )
-            # A known Namespace scopes the query, so the row repeats it.
-            (ns, vmName) = vmiRows[0].split()[:2]
-
-        if not ns:
-            raise TargetError(
-                'Namespace unknown; set BSOD_DET__NS '
-                '(or BSOD_DET__DOM__NAME=<ns>_<vm>).'
-            )
-
-        podName = (self.podName or FindLauncherPod(ns, vmName))
-        if not podName:
-            raise TargetError(
-                f'No running virt-launcher pod for VM `{vmName}` '
-                f'in ns `{ns}`.'
-            )
-        self.target = GuestTarget(
-            ns=ns,
-            vmName=vmName,
-            podName=podName,
-            domName=(self.domName or f'{ns}_{vmName}'),
-        )
-        return self.target
+        self.ns = ns or os.environ['BSOD_DET__NS']
+        self.vmName = vmName or os.environ['BSOD_DET__VM__NAME']
+        self.podName = podName or os.environ['BSOD_DET__POD__NAME']
 
     def SendCommand(
         self,
@@ -236,19 +112,17 @@ class GuestAgent:
         Send one QMP command and return the reply's `return` payload.
 
         The `timeout` bounds the oc request and the virsh wait (the subprocess
-        gets 5s more). Raises TargetError if the target cannot be resolved,
-        and RuntimeError on a transport or virsh failure, non-JSON output, or
-        a JSON object without `return`.
+        gets 5s more). Raises RuntimeError on a transport or virsh failure,
+        non-JSON output, or a JSON object without `return`.
         '''
-        target = self.ResolveTarget()
         processTimeout = timeout + 5
         try:
             completed = subprocess.run(
                 [
-                    'oc', '-n', target.ns, f'--request-timeout={timeout}s',
-                    'exec', target.podName, '-c', 'compute', '--',
+                    'oc', '-n', self.ns, f'--request-timeout={timeout}s',
+                    'exec', self.podName, '-c', 'compute', '--',
                     'virsh', 'qemu-agent-command', '--timeout', str(timeout),
-                    target.domName, json.dumps(qmpCommand),
+                    f'{self.ns}_{self.vmName}', json.dumps(qmpCommand),
                 ],
                 capture_output=True,
                 timeout=processTimeout,
@@ -334,11 +208,10 @@ class GuestAgent:
         '''
         Launch a crash-inducing guest program and report how it ended.
 
-        A launch failure is raised (RuntimeError or TargetError) and is never
-        reported as a crash. After the launch is acknowledged, any agent error
-        is the crash signal and returns
-        {'pid', 'disconnected': True, 'message'}; otherwise ExitedResult() or
-        a timeout record.
+        A launch failure is raised and is never reported as a crash. After
+        the launch is acknowledged, any agent error is the crash signal and
+        returns {'pid', 'disconnected': True, 'message'}; otherwise
+        ExitedResult() or a timeout record.
         '''
         pid = self.LaunchProgram(path, args, timeout=20)
         deadline = time.monotonic() + pollTimeout
@@ -460,7 +333,9 @@ def Main(argv: list[str]) -> int:
 
     The `argv` includes the program name. Usage errors and unknown commands
     return 2 before any `oc` call. Each call builds its own GuestAgent, so no
-    target state outlives the call.
+    target state outlives the call. The GuestAgent is built after the
+    argument-count check, so a missing target setting raises KeyError before
+    an unknown command or malformed psfile companions are reported.
     '''
     if (len(argv) < 2):
         print(__doc__)
@@ -479,54 +354,50 @@ def Main(argv: list[str]) -> int:
         Log(f'{subCmd} requires {argText}')
         return 2
     guestAgent = GuestAgent()
-    try:
-        if (subCmd == 'ping'):
-            pingCommand = {'execute': 'guest-ping'}
-            print(guestAgent.SendCommand(pingCommand, timeout=10))
+    if (subCmd == 'ping'):
+        pingCommand = {'execute': 'guest-ping'}
+        print(guestAgent.SendCommand(pingCommand, timeout=10))
+        return 0
+    if (subCmd == 'exec'):
+        return PrintExecResult(guestAgent.GuestExec(argv[2], argv[3:]))
+    if (subCmd == 'exec-crash'):
+        confirmTimeout = int(
+            os.environ.get('BSOD_TRIGGER_CONFIRM_TIMEOUT', '45')
+        )
+        result = guestAgent.GuestExecCrash(
+            argv[2],
+            argv[3:],
+            pollTimeout=confirmTimeout,
+        )
+        if result.get('disconnected'):
+            print(json.dumps(result, sort_keys=True))
             return 0
-        if (subCmd == 'exec'):
-            return PrintExecResult(guestAgent.GuestExec(argv[2], argv[3:]))
-        if (subCmd == 'exec-crash'):
-            confirmTimeout = int(
-                os.environ.get('BSOD_TRIGGER_CONFIRM_TIMEOUT', '45')
-            )
-            result = guestAgent.GuestExecCrash(
-                argv[2],
-                argv[3:],
-                pollTimeout=confirmTimeout,
-            )
-            if result.get('disconnected'):
-                print(json.dumps(result, sort_keys=True))
-                return 0
-            return PrintExecResult(result)
-        if (subCmd == 'put'):
-            fileSize = guestAgent.GuestPut(argv[2], argv[3])
-            print(f'wrote {fileSize} bytes -> {argv[3]}')
-            return 0
-        if (subCmd == 'psfile'):
-            # The script goes to the Windows system temporary directory, which
-            #   always exists.
-            localPath = argv[2]
-            scriptName = localPath.replace('\\', '/').split('/')[-1]
-            guestPath = 'C:\\Windows\\Temp\\' + scriptName
-            try: (companions, psArgs) = ParsePSfileArgs(argv[3:])
-            except ValueError as err:
-                Log(str(err))
-                return 2
-            uploads = [(localPath, guestPath), *companions]
-            for (uploadLocal, uploadGuest) in uploads:
-                uploadSize = guestAgent.GuestPut(uploadLocal, uploadGuest)
-                Log(f'uploaded {uploadSize} bytes -> {uploadGuest}')
-            psCommand = [
-                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', guestPath,
-                *psArgs,
-            ]
-            return PrintExecResult(
-                guestAgent.GuestExec('powershell.exe', psCommand)
-            )
-    except TargetError as err:
-        Log(f'bridge--host-guest: {err}')
-        return 1
+        return PrintExecResult(result)
+    if (subCmd == 'put'):
+        fileSize = guestAgent.GuestPut(argv[2], argv[3])
+        print(f'wrote {fileSize} bytes -> {argv[3]}')
+        return 0
+    if (subCmd == 'psfile'):
+        # The script goes to the Windows system temporary directory, which
+        #   always exists.
+        localPath = argv[2]
+        scriptName = localPath.replace('\\', '/').split('/')[-1]
+        guestPath = 'C:\\Windows\\Temp\\' + scriptName
+        try: (companions, psArgs) = ParsePSfileArgs(argv[3:])
+        except ValueError as err:
+            Log(str(err))
+            return 2
+        uploads = [(localPath, guestPath), *companions]
+        for (uploadLocal, uploadGuest) in uploads:
+            uploadSize = guestAgent.GuestPut(uploadLocal, uploadGuest)
+            Log(f'uploaded {uploadSize} bytes -> {uploadGuest}')
+        psCommand = [
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', guestPath,
+            *psArgs,
+        ]
+        return PrintExecResult(
+            guestAgent.GuestExec('powershell.exe', psCommand)
+        )
     print('unknown cmd', subCmd)
     return 2
 
