@@ -582,7 +582,7 @@ class GuestAgentExitTests(unittest.TestCase):
         outcome = self.RunMain('exec-crash', inertExe, environ=environ)
         self.assertEqual(
             outcome,
-            (124, '', 'crash command remained observable for 3s\n'),
+            (124, '', 'Crash command remained observable for 3s\n'),
         )
         expected = ['guest-exec'] + (['guest-exec-status'] * 3)
         self.assertEqual(fakeOC.ExecuteNames(), expected)
@@ -635,18 +635,24 @@ class GuestAgentExitTests(unittest.TestCase):
         for (reply, expected) in (
             (
                 subprocess.TimeoutExpired('oc', 15),
-                'oc exec timed out after 15s',
+                '^The `oc exec` timed out after 15s',
             ),
             (
                 OSError('fixture: no oc client'),
-                'oc exec failed: fixture: no oc client',
+                '^The `oc exec` failed: fixture: no oc client$',
             ),
             (
                 'error: fixture virsh failure',
-                r'virsh failed \(timeout=10\): error: fixture virsh failure',
+                (
+                    r'^The `virsh` failed \(timeout=10\): '
+                    r'error: fixture virsh failure$'
+                ),
             ),
-            (RawStdout('not json'), 'invalid response from virsh: not json'),
-            (RawStdout('{"error": {}}'), 'invalid response from virsh'),
+            (
+                RawStdout('not json'),
+                '^Invalid response from `virsh`: not json',
+            ),
+            (RawStdout('{"error": {}}'), '^Invalid response from `virsh`'),
         ):
             with self.subTest(expected=expected):
                 self.UseOC(FakeOC(replies={'guest-ping': [reply]}))
@@ -664,7 +670,7 @@ class GuestAgentExitTests(unittest.TestCase):
             {
                 'pid': 42,
                 'disconnected': True,
-                'message': f'oc exec timed out after 10s: {hang}',
+                'message': f'The `oc exec` timed out after 10s: {hang}',
             },
         )
 
@@ -681,11 +687,11 @@ class GuestAgentExitTests(unittest.TestCase):
             'psfile <local.ps1>',
         ):
             self.assertIn(f'bridge--host-guest.py {usage}', stdout)
-        putUsage = 'put requires a local path and a guest path\n'
+        putUsage = 'The `put` requires a local path and a guest path\n'
         for (cliArgs, expectedStderr) in (
-            (['exec'], 'exec requires a program\n'),
-            (['exec-crash'], 'exec-crash requires a program\n'),
-            (['psfile'], 'psfile requires a local PowerShell file\n'),
+            (['exec'], 'The `exec` requires a program\n'),
+            (['exec-crash'], 'The `exec-crash` requires a program\n'),
+            (['psfile'], 'The `psfile` requires a local PowerShell file\n'),
             (['put'], putUsage),
             (['put', 'local-only'], putUsage),
         ):
@@ -696,9 +702,9 @@ class GuestAgentExitTests(unittest.TestCase):
         # after GuestAgent() has read the target settings.
         malformedPSfile = ['psfile', 'script.ps1', '--companion', 'local.json']
         for (cliArgs, expectedStdout, expectedStderr) in (
-            (['get', r'C:\remote', 'local'], 'unknown cmd get\n', ''),
-            (['exec-nowait', 'fixture.exe'], 'unknown cmd exec-nowait\n', ''),
-            (['bogus'], 'unknown cmd bogus\n', ''),
+            (['get', r'C:\remote', 'local'], 'Unknown cmd get\n', ''),
+            (['exec-nowait', 'fixture.exe'], 'Unknown cmd exec-nowait\n', ''),
+            (['bogus'], 'Unknown cmd bogus\n', ''),
             (malformedPSfile, '', f'{companionUsage}\n'),
         ):
             with self.subTest(cliArgs=cliArgs):
@@ -837,14 +843,14 @@ class GuestAgentExitTests(unittest.TestCase):
             mock.call(launch, timeout=300),
         )
         sendCommand.side_effect = [{'pid': 6}, RuntimeError('blip')]
-        lastPollError = 'guest-exec timed out waiting for pid 6: blip'
+        lastPollError = '^The `guest-exec` timed out waiting for pid 6: blip'
         with self.assertRaisesRegex(RuntimeError, lastPollError):
             guestAgent.GuestExec('fixture.exe', [], pollTimeout=10)
         sendCommand.side_effect = [{'pid': 7}] + ([{'exited': False}] * 3)
         result = guestAgent.GuestExec('fixture.exe', [], pollTimeout=9)
         self.assertEqual(
             result,
-            {'pid': 7, 'timeout': True, 'message': 'waited 9s without exit'},
+            {'pid': 7, 'timeout': True, 'message': 'Waited 9s without exit'},
         )
 
     def test_GuestExec_DefaultPollWindowIs600Seconds(self):
@@ -852,11 +858,11 @@ class GuestAgentExitTests(unittest.TestCase):
         self.PatchAgent('SendCommand', side_effect=replies)
         self.SetAmbientEnviron(explicitTarget)
         result = self.module.GuestAgent().GuestExec('fixture.exe', [])
-        self.assertEqual(result['message'], 'waited 600s without exit')
+        self.assertEqual(result['message'], 'Waited 600s without exit')
         self.assertEqual(self.clock.now, 1600.0)
 
     def test_PrintExecResult_RelaysOutputTimeoutAndMissingExitCode(self):
-        noExitCode = 'guest command did not report an exit code\n'
+        noExitCode = 'Guest command did not report an exit code\n'
         for (result, expected) in (
             (
                 {'exitcode': 0, 'stdout': 'out\n', 'stderr': 'err'},
@@ -987,7 +993,7 @@ class GuestAgentExitTests(unittest.TestCase):
                 '-File', scriptGuest, '-VerifyOnly',
             ]),
         ])
-        self.assertIn(f'uploaded 3 bytes -> {scriptGuest}', stderr)
+        self.assertIn(f'Uploaded 3 bytes -> {scriptGuest}', stderr)
 
     def test_BridgeScript_ClassAnnotationsLoadOnPython39(self):
         '''

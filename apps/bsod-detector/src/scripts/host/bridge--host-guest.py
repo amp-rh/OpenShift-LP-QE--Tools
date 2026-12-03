@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 '''
-bridge--host-guest.py -- drive a KubeVirt Windows guest through the
+bridge--host-guest.py -- Drive a KubeVirt Windows guest through the
 qemu-guest-agent.
 
 Every agent command runs in the virt-launcher Pod's compute container as
@@ -32,15 +32,15 @@ TARGET
 
 ENVIRONMENT
     BSOD_TRIGGER_CONFIRM_TIMEOUT
-        exec-crash confirmation window in seconds (default 45).
+        The exec-crash confirmation window in seconds (default 45).
 
 EXIT STATUS
-    exec, exec-crash and psfile exit with the low 8 bits of the guest exit
-    code (256 becomes 0). Otherwise: 0 success (exec-crash: the expected agent
-    loss), 1 error (e.g. missing target setting, agent or transport failure),
-    2 usage or unknown command (other than a missing subcommand or argument,
-    only reported once the TARGET settings are set), 124 not exited in time,
-    125 no exit code.
+    The exec, exec-crash and psfile subcommands exit with the low 8 bits of
+    the guest exit code (256 becomes 0). Otherwise: 0 success (exec-crash:
+    the expected agent loss), 1 error (e.g. missing target setting, agent or
+    transport failure), 2 usage or unknown command (other than a missing
+    subcommand or argument, only reported once the TARGET settings are set),
+    124 not exited in time, 125 no exit code.
 '''
 import base64
 import json
@@ -131,21 +131,23 @@ class GuestAgent:
             )
         except subprocess.TimeoutExpired as err:
             raise RuntimeError(
-                f'oc exec timed out after {processTimeout}s: {err}'
+                f'The `oc exec` timed out after {processTimeout}s: {err}'
             ) from err
         except Exception as err:
-            raise RuntimeError(f'oc exec failed: {err}') from err
+            raise RuntimeError(f'The `oc exec` failed: {err}') from err
         if completed.returncode:
             failure = (
                 completed.stderr.strip() or
                 completed.stdout.strip() or
                 'unknown error'
             )
-            raise RuntimeError(f'virsh failed (timeout={timeout}): {failure}')
+            raise RuntimeError(
+                f'The `virsh` failed (timeout={timeout}): {failure}'
+            )
         try: return json.loads(completed.stdout)['return']
         except (json.JSONDecodeError, KeyError) as err:
             raise RuntimeError(
-                f'invalid response from virsh: {completed.stdout}: {err}'
+                f'Invalid response from `virsh`: {completed.stdout}: {err}'
             ) from err
 
     def LaunchProgram(self, path: str, args: list[str], timeout: int) -> int:
@@ -190,13 +192,14 @@ class GuestAgent:
             except RuntimeError as err:
                 if ((deadline - time.time()) <= 10):
                     raise RuntimeError(
-                        f'guest-exec timed out waiting for pid {pid}: {err}'
+                        'The `guest-exec` timed out waiting for '
+                        f'pid {pid}: {err}'
                     ) from err
             time.sleep(3)
         return {
             'pid': pid,
             'timeout': True,
-            'message': f'waited {pollTimeout}s without exit',
+            'message': f'Waited {pollTimeout}s without exit',
         }
 
     def GuestExecCrash(
@@ -226,7 +229,7 @@ class GuestAgent:
         return {
             'pid': pid,
             'timeout': True,
-            'message': f'crash command remained observable for {pollTimeout}s',
+            'message': f'Crash command remained observable for {pollTimeout}s',
         }
 
     def GuestPut(self, localPath: str, guestPath: str) -> int:
@@ -295,7 +298,7 @@ def PrintExecResult(result: dict[str, Any]) -> int:
         return 124
     exitCode = result.get('exitcode')
     if (exitCode is None):
-        Log('guest command did not report an exit code')
+        Log('Guest command did not report an exit code')
         return 125
     return int(exitCode)
 
@@ -342,7 +345,7 @@ def Main(argv: list[str]) -> int:
         return 2
     subCmd = argv[1]
     # subCmd -> (argCount, argText); others default to (0, ''): ping needs
-    # none and unknown commands reach 'unknown cmd' below.
+    # none and unknown commands reach 'Unknown cmd' below.
     requiredArgs = {
         'exec': (1, 'a program'),
         'exec-crash': (1, 'a program'),
@@ -351,7 +354,7 @@ def Main(argv: list[str]) -> int:
     }
     (argCount, argText) = requiredArgs.get(subCmd, (0, ''))
     if (len(argv) < (2 + argCount)):
-        Log(f'{subCmd} requires {argText}')
+        Log(f'The `{subCmd}` requires {argText}')
         return 2
     guestAgent = GuestAgent()
     if (subCmd == 'ping'):
@@ -375,7 +378,7 @@ def Main(argv: list[str]) -> int:
         return PrintExecResult(result)
     if (subCmd == 'put'):
         fileSize = guestAgent.GuestPut(argv[2], argv[3])
-        print(f'wrote {fileSize} bytes -> {argv[3]}')
+        print(f'Wrote {fileSize} bytes -> {argv[3]}')
         return 0
     if (subCmd == 'psfile'):
         # The script goes to the Windows system temporary directory, which
@@ -390,7 +393,7 @@ def Main(argv: list[str]) -> int:
         uploads = [(localPath, guestPath), *companions]
         for (uploadLocal, uploadGuest) in uploads:
             uploadSize = guestAgent.GuestPut(uploadLocal, uploadGuest)
-            Log(f'uploaded {uploadSize} bytes -> {uploadGuest}')
+            Log(f'Uploaded {uploadSize} bytes -> {uploadGuest}')
         psCommand = [
             '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', guestPath,
             *psArgs,
@@ -398,7 +401,7 @@ def Main(argv: list[str]) -> int:
         return PrintExecResult(
             guestAgent.GuestExec('powershell.exe', psCommand)
         )
-    print('unknown cmd', subCmd)
+    print('Unknown cmd', subCmd)
     return 2
 
 
