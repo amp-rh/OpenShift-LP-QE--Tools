@@ -443,9 +443,9 @@ class GuestAgentExitTests(unittest.TestCase):
         # Fail closed: any subprocess call not answered by a FakeOC errors the
         # test instead of running.
         self.UseOC(None)
-        # A GuestAgent built without an environ mapping reads os.environ, so
-        # no ambient BSOD_DET__* target may reach it.
-        self.SetAmbientTarget({})
+        # GuestAgent and Main read os.environ, so no ambient BSOD_* target or
+        # confirmation timeout may reach them.
+        self.SetAmbientEnviron({})
         self.clock = FakeClock()
         self.Patch(self.module, 'time', new=types.SimpleNamespace(
             time=self.clock.Now,
@@ -459,17 +459,17 @@ class GuestAgentExitTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return patcher.start()
 
-    def SetAmbientTarget(self, target):
+    def SetAmbientEnviron(self, environ):
         '''
-        Replace the BSOD_DET__* keys of os.environ with `target` for this test
-        only.
+        Replace the BSOD_* keys of os.environ (the bridge's target and
+        confirmation timeout) with `environ` for this test only.
         '''
         patcher = mock.patch.dict(os.environ)
         self.addCleanup(patcher.stop)
         patcher.start()
-        staleKeys = [key for key in os.environ if key.startswith('BSOD_DET__')]
+        staleKeys = [key for key in os.environ if key.startswith('BSOD_')]
         for key in staleKeys: del os.environ[key]
-        os.environ.update(target)
+        os.environ.update(environ)
 
     def PatchAgent(self, name, **kwargs):
         '''Patch the GuestAgent attribute `name` for this test only.'''
@@ -502,20 +502,24 @@ class GuestAgentExitTests(unittest.TestCase):
             yield (out, err)
 
     def RunMain(self, *cliArgs, environ=None):
-        '''Run Main() with an explicit environment; return status, output.'''
+        '''
+        Run Main() with `environ` added to os.environ for this call only;
+        return status, output.
+        '''
         argv = ['bridge--host-guest.py', *cliArgs]
-        environ = ({} if (environ is None) else environ)
-        with self.CaptureOutput() as (stdout, stderr):
-            status = self.module.Main(argv, environ)
+        environPatch = mock.patch.dict(os.environ, (environ or {}))
+        with environPatch, self.CaptureOutput() as (stdout, stderr):
+            status = self.module.Main(argv)
         return (status, stdout.getvalue(), stderr.getvalue())
 
-    def Resolve(self, **target):
+    def Resolve(self, *, environ=None, **target):
         '''
         Resolve the target of a new GuestAgent built from the `target`
-        keywords; omitted fields come from a passed `environ`, else from the
-        os.environ that setUp() cleared of BSOD_DET__* keys.
+        keywords while `environ` is added to os.environ; omitted fields come
+        from `environ` only, as setUp() cleared the BSOD_* keys.
         '''
-        return self.module.GuestAgent(**target).ResolveTarget()
+        with mock.patch.dict(os.environ, (environ or {})):
+            return self.module.GuestAgent(**target).ResolveTarget()
 
     def test_Main_ExecPropagatesNonzeroGuestExit(self):
         result = {'exitcode': 7, 'stdout': 'out', 'stderr': 'err'}
@@ -577,6 +581,7 @@ class GuestAgentExitTests(unittest.TestCase):
         refusal = 'fixture launch refused'
         replies = {'guest-exec': [f'error: {refusal}']}
         fakeOC = self.UseOC(FakeOC(replies=replies))
+        self.SetAmbientEnviron(explicitTarget)
         argv = ['bridge--host-guest.py', 'exec-crash', inertExe]
         with self.CaptureOutput() as (stdout, _):
             self.assertRaisesRegex(
@@ -584,7 +589,6 @@ class GuestAgentExitTests(unittest.TestCase):
                 refusal,
                 self.module.Main,
                 argv,
-                explicitTarget,
             )
         self.assertEqual(stdout.getvalue(), '')
         self.assertEqual(fakeOC.ExecuteNames(), ['guest-exec'])
@@ -616,8 +620,17 @@ class GuestAgentExitTests(unittest.TestCase):
             self.RunMain('exec-crash', inertExe, environ=environ)
         sendCommand.assert_not_called()
 
+    def test_Main_ExecCrashConfirmTimeoutDefaultsTo45Seconds(self):
+        guestExecCrash = self.PatchAgent(
+            'GuestExecCrash',
+            return_value={'exitcode': 0},
+        )
+        self.assertEqual(self.RunMain('exec-crash', inertExe), (0, '', ''))
+        guestExecCrash.assert_called_once_with(inertExe, [], pollTimeout=45)
+
     def test_SendCommand_TransportFailuresBecomeRuntimeError(self):
-        guestAgent = self.module.GuestAgent(environ=explicitTarget)
+        self.SetAmbientEnviron(explicitTarget)
+        guestAgent = self.module.GuestAgent()
         pingCommand = {'execute': 'guest-ping'}
         for (reply, expected) in (
             (
@@ -746,7 +759,7 @@ class GuestAgentExitTests(unittest.TestCase):
         )
 
     def test_GuestAgent_OnlyOmittedFieldsFallBackToEnvironment(self):
-        self.SetAmbientTarget(ambientTarget)
+        self.SetAmbientEnviron(ambientTarget)
         fromEnv = ('ns-env', 'vm-env', 'pod-env', 'dom-env')
         explicitFields = {
             'ns': 'ns-x',
@@ -760,13 +773,6 @@ class GuestAgentExitTests(unittest.TestCase):
             ({'ns': 'foo'}, ('foo', 'vm-env', 'pod-env', 'dom-env')),
             ({'ns': '', 'podName': ''}, ('', 'vm-env', '', 'dom-env')),
             (explicitFields, ('ns-x', 'vm-x', 'pod-x', 'dom-x')),
-            ({'environ': {}}, ('', '', '', '')),
-            ({'ns': 'foo', 'environ': {}}, ('foo', '', '', '')),
-            ({'environ': explicitTarget}, ('ns-a', 'vm-a', 'pod-a', '')),
-            (
-                {'vmName': 'vm-x', 'environ': explicitTarget},
-                ('ns-a', 'vm-x', 'pod-a', ''),
-            ),
         ):
             with self.subTest(kwargs=kwargs):
                 guestAgent = self.module.GuestAgent(**kwargs)
@@ -781,14 +787,10 @@ class GuestAgentExitTests(unittest.TestCase):
                 # every subprocess call).
                 self.assertIsNone(guestAgent.target)
 
-    def test_GuestAgent_EnvironIsKeywordOnly(self):
-        with self.assertRaises(TypeError):
-            self.module.GuestAgent('ns-x', 'vm-x', 'pod-x', 'dom-x', {})
-
     def test_GuestAgent_ReadsOSEnvironAtConstructionNotResolution(self):
         fakeOC = self.UseOC(FakeOC())
         guestAgent = self.module.GuestAgent()
-        self.SetAmbientTarget(ambientTarget)
+        self.SetAmbientEnviron(ambientTarget)
         self.assertEqual(self.module.GuestAgent().ns, 'ns-env')
         self.assertEqual(guestAgent.ns, '')
         self.assertEqual(fakeOC.calls, [])
@@ -839,21 +841,6 @@ class GuestAgentExitTests(unittest.TestCase):
             ('ns-a', 'vm-a', podA, 'ns-a_vm-a'),
         )
         self.assertEqual(fakeOC.Lookups(), [['get', 'ns-a', 'pod']])
-
-    def test_Main_BuildsGuestAgentFromItsEnvironMappingOnly(self):
-        self.SetAmbientTarget(ambientTarget)
-        fakeOC = self.UseOC(FakeOC(replies={'guest-ping': [{}]}))
-        (status, stdout, _) = self.RunMain('ping', environ=explicitTarget)
-        self.assertEqual((status, stdout), (0, '{}\n'))
-        self.assertEqual(
-            fakeOC.AgentCalls(),
-            [('ns-a', 'pod-a', 'ns-a_vm-a', 'guest-ping')],
-        )
-        fakeOC.calls.clear()
-        # An empty mapping is authoritative: the ambient target is not used.
-        self.assertEqual(self.RunMain('ping'), (1, '', noVMIError))
-        self.assertEqual(fakeOC.Lookups(), [['get', '', 'vmi']])
-        self.assertEqual(fakeOC.AgentCalls(), [])
 
     def test_ResolveTarget_DerivationRules(self):
         podV = 'virt-launcher-vm-v-abcde'
@@ -1002,7 +989,8 @@ class GuestAgentExitTests(unittest.TestCase):
             'guest-file-write': [FullWriteReply],
             'guest-file-close': [{}],
         }))
-        guestAgent = self.module.GuestAgent(environ=explicitTarget)
+        self.SetAmbientEnviron(explicitTarget)
+        guestAgent = self.module.GuestAgent()
         openMock = self.PatchOpen(payload)
         with self.CaptureOutput() as (_, stderr):
             fileSize = guestAgent.GuestPut('payload.bin', guestPath)

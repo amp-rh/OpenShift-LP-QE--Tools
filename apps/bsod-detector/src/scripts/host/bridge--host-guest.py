@@ -44,7 +44,6 @@ EXIT STATUS
     2 usage or unknown command, 124 not exited in time, 125 no exit code.
 '''
 import base64
-from collections.abc import Mapping
 import json
 import os
 import subprocess
@@ -141,13 +140,10 @@ class GuestAgent:
         vmName: Optional[str] = None,
         podName: Optional[str] = None,
         domName: Optional[str] = None,
-        *,
-        environ: Optional[Mapping[str, str]] = None,
     ) -> None:
         '''
         Take each target field from its argument; only an omitted (None)
-        field falls back to its BSOD_DET__* key. The keys come from `environ`
-        when given (even if empty), else from `os.environ`, and are read here,
+        field falls back to its BSOD_DET__* key in `os.environ`, read here,
         not when the target resolves.
 
         ResolveTarget derives or looks up an explicit `''` like an unset
@@ -155,11 +151,14 @@ class GuestAgent:
         from the environment for an overridden `ns` or `vmName`; pass
         `podName=''` and `domName=''` to force their lookup and derivation.
         '''
-        if (environ is None): environ = os.environ
-        if (ns is None): ns = environ.get('BSOD_DET__NS', '')
-        if (vmName is None): vmName = environ.get('BSOD_DET__VM__NAME', '')
-        if (podName is None): podName = environ.get('BSOD_DET__POD__NAME', '')
-        if (domName is None): domName = environ.get('BSOD_DET__DOM__NAME', '')
+        if (ns is None):
+            ns = os.environ.get('BSOD_DET__NS', '')
+        if (vmName is None):
+            vmName = os.environ.get('BSOD_DET__VM__NAME', '')
+        if (podName is None):
+            podName = os.environ.get('BSOD_DET__POD__NAME', '')
+        if (domName is None):
+            domName = os.environ.get('BSOD_DET__DOM__NAME', '')
         self.ns = ns
         self.vmName = vmName
         self.podName = podName
@@ -454,7 +453,7 @@ def ParsePSfileArgs(
     return (companions, [])
 
 
-def Main(argv: list[str], environ: Mapping[str, str]) -> int:
+def Main(argv: list[str]) -> int:
     '''
     Run one subcommand and return its exit status (see EXIT STATUS in the
     module docstring).
@@ -479,7 +478,7 @@ def Main(argv: list[str], environ: Mapping[str, str]) -> int:
     if (len(argv) < (2 + argCount)):
         Log(f'{subCmd} requires {argText}')
         return 2
-    guestAgent = GuestAgent(environ=environ)
+    guestAgent = GuestAgent()
     try:
         if (subCmd == 'ping'):
             pingCommand = {'execute': 'guest-ping'}
@@ -489,7 +488,7 @@ def Main(argv: list[str], environ: Mapping[str, str]) -> int:
             return PrintExecResult(guestAgent.GuestExec(argv[2], argv[3:]))
         if (subCmd == 'exec-crash'):
             confirmTimeout = int(
-                environ.get('BSOD_TRIGGER_CONFIRM_TIMEOUT', '45')
+                os.environ.get('BSOD_TRIGGER_CONFIRM_TIMEOUT', '45')
             )
             result = guestAgent.GuestExecCrash(
                 argv[2],
@@ -533,4 +532,4 @@ def Main(argv: list[str], environ: Mapping[str, str]) -> int:
 
 
 if (__name__ == '__main__'):
-    sys.exit(Main(sys.argv, os.environ))
+    sys.exit(Main(sys.argv))
