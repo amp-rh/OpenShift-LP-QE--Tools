@@ -582,7 +582,7 @@ class GuestAgentExitTests(unittest.TestCase):
         outcome = self.RunMain('exec-crash', inertExe, environ=environ)
         self.assertEqual(
             outcome,
-            (124, '', 'Crash command remained observable for 3s\n'),
+            (124, '', 'Crash command remained observable for 3s.\n'),
         )
         expected = ['guest-exec'] + (['guest-exec-status'] * 3)
         self.assertEqual(fakeOC.ExecuteNames(), expected)
@@ -687,11 +687,11 @@ class GuestAgentExitTests(unittest.TestCase):
             'psfile <local.ps1>',
         ):
             self.assertIn(f'bridge--host-guest.py {usage}', stdout)
-        putUsage = 'The `put` requires a local path and a guest path\n'
+        putUsage = 'The `put` requires a local path and a guest path.\n'
         for (cliArgs, expectedStderr) in (
-            (['exec'], 'The `exec` requires a program\n'),
-            (['exec-crash'], 'The `exec-crash` requires a program\n'),
-            (['psfile'], 'The `psfile` requires a local PowerShell file\n'),
+            (['exec'], 'The `exec` requires a program.\n'),
+            (['exec-crash'], 'The `exec-crash` requires a program.\n'),
+            (['psfile'], 'The `psfile` requires a local PowerShell file.\n'),
             (['put'], putUsage),
             (['put', 'local-only'], putUsage),
         ):
@@ -702,9 +702,9 @@ class GuestAgentExitTests(unittest.TestCase):
         # after GuestAgent() has read the target settings.
         malformedPSfile = ['psfile', 'script.ps1', '--companion', 'local.json']
         for (cliArgs, expectedStdout, expectedStderr) in (
-            (['get', r'C:\remote', 'local'], 'Unknown cmd get\n', ''),
-            (['exec-nowait', 'fixture.exe'], 'Unknown cmd exec-nowait\n', ''),
-            (['bogus'], 'Unknown cmd bogus\n', ''),
+            (['get', r'C:\remote', 'local'], 'Unknown cmd: get\n', ''),
+            (['exec-nowait', 'fixture.exe'], 'Unknown cmd: exec-nowait\n', ''),
+            (['bogus'], 'Unknown cmd: bogus\n', ''),
             (malformedPSfile, '', f'{companionUsage}\n'),
         ):
             with self.subTest(cliArgs=cliArgs):
@@ -850,7 +850,7 @@ class GuestAgentExitTests(unittest.TestCase):
         result = guestAgent.GuestExec('fixture.exe', [], pollTimeout=9)
         self.assertEqual(
             result,
-            {'pid': 7, 'timeout': True, 'message': 'Waited 9s without exit'},
+            {'pid': 7, 'timeout': True, 'message': 'Waited 9s without exit.'},
         )
 
     def test_GuestExec_DefaultPollWindowIs600Seconds(self):
@@ -858,11 +858,11 @@ class GuestAgentExitTests(unittest.TestCase):
         self.PatchAgent('SendCommand', side_effect=replies)
         self.SetAmbientEnviron(explicitTarget)
         result = self.module.GuestAgent().GuestExec('fixture.exe', [])
-        self.assertEqual(result['message'], 'Waited 600s without exit')
+        self.assertEqual(result['message'], 'Waited 600s without exit.')
         self.assertEqual(self.clock.now, 1600.0)
 
     def test_PrintExecResult_RelaysOutputTimeoutAndMissingExitCode(self):
-        noExitCode = 'Guest command did not report an exit code\n'
+        noExitCode = 'Guest command did not report an exit code.\n'
         for (result, expected) in (
             (
                 {'exitcode': 0, 'stdout': 'out\n', 'stderr': 'err'},
@@ -900,7 +900,7 @@ class GuestAgentExitTests(unittest.TestCase):
         openMock.assert_called_once_with('payload.bin', 'rb')
         self.assertEqual(
             stderr.getvalue(),
-            f'Wrote 65792 bytes -> {guestPath} (0 MB)\n',
+            f'Wrote 65792 bytes -> {guestPath} (0 MB).\n',
         )
         self.assertEqual(fakeOC.ExecuteNames(), [
             'guest-file-open',
@@ -961,7 +961,7 @@ class GuestAgentExitTests(unittest.TestCase):
         self.assertEqual(uploaded, fileSize)
         self.assertEqual(stderr.getvalue(), (
             '  Uploaded 50 MB...\n'
-            'Wrote 52428801 bytes -> C:\\Temp\\big.bin (50 MB)\n'
+            'Wrote 52428801 bytes -> C:\\Temp\\big.bin (50 MB).\n'
         ))
         # One open, 801 writes (800 full chunks and one byte), one close.
         self.assertEqual(sendCommand.call_count, 803)
@@ -993,7 +993,7 @@ class GuestAgentExitTests(unittest.TestCase):
                 '-File', scriptGuest, '-VerifyOnly',
             ]),
         ])
-        self.assertIn(f'Uploaded 3 bytes -> {scriptGuest}', stderr)
+        self.assertIn(f'Uploaded 3 bytes: {scriptGuest}', stderr)
 
     def test_BridgeScript_ClassAnnotationsLoadOnPython39(self):
         '''

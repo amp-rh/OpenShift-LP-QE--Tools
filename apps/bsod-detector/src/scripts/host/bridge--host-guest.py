@@ -199,7 +199,7 @@ class GuestAgent:
         return {
             'pid': pid,
             'timeout': True,
-            'message': f'Waited {pollTimeout}s without exit',
+            'message': f'Waited {pollTimeout}s without exit.',
         }
 
     def GuestExecCrash(
@@ -229,7 +229,9 @@ class GuestAgent:
         return {
             'pid': pid,
             'timeout': True,
-            'message': f'Crash command remained observable for {pollTimeout}s',
+            'message': (
+                f'Crash command remained observable for {pollTimeout}s.'
+            ),
         }
 
     def GuestPut(self, localPath: str, guestPath: str) -> int:
@@ -280,7 +282,7 @@ class GuestAgent:
                 timeout=300,
             )
         fileMiB = fileSize // mebibyte
-        Log(f'Wrote {fileSize} bytes -> {guestPath} ({fileMiB} MB)')
+        Log(f'Wrote {fileSize} bytes -> {guestPath} ({fileMiB} MB).')
         return fileSize
 
 
@@ -298,7 +300,7 @@ def PrintExecResult(result: dict[str, Any]) -> int:
         return 124
     exitCode = result.get('exitcode')
     if (exitCode is None):
-        Log('Guest command did not report an exit code')
+        Log('Guest command did not report an exit code.')
         return 125
     return int(exitCode)
 
@@ -354,7 +356,7 @@ def Main(argv: list[str]) -> int:
     }
     (argCount, argText) = requiredArgs.get(subCmd, (0, ''))
     if (len(argv) < (2 + argCount)):
-        Log(f'The `{subCmd}` requires {argText}')
+        Log(f'The `{subCmd}` requires {argText}.')
         return 2
     guestAgent = GuestAgent()
     if (subCmd == 'ping'):
@@ -378,7 +380,7 @@ def Main(argv: list[str]) -> int:
         return PrintExecResult(result)
     if (subCmd == 'put'):
         fileSize = guestAgent.GuestPut(argv[2], argv[3])
-        print(f'Wrote {fileSize} bytes -> {argv[3]}')
+        print(f'Wrote {fileSize} bytes: {argv[3]}')
         return 0
     if (subCmd == 'psfile'):
         # The script goes to the Windows system temporary directory, which
@@ -393,7 +395,7 @@ def Main(argv: list[str]) -> int:
         uploads = [(localPath, guestPath), *companions]
         for (uploadLocal, uploadGuest) in uploads:
             uploadSize = guestAgent.GuestPut(uploadLocal, uploadGuest)
-            Log(f'Uploaded {uploadSize} bytes -> {uploadGuest}')
+            Log(f'Uploaded {uploadSize} bytes: {uploadGuest}')
         psCommand = [
             '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', guestPath,
             *psArgs,
@@ -401,7 +403,7 @@ def Main(argv: list[str]) -> int:
         return PrintExecResult(
             guestAgent.GuestExec('powershell.exe', psCommand)
         )
-    print('Unknown cmd', subCmd)
+    print('Unknown cmd:', subCmd)
     return 2
 
 

@@ -494,12 +494,12 @@ RunGuestAgent() { RunWithOCMock "${guestAgentEnvArr[@]}" "${REAL_PYTHON}" "${hos
     [ "${status}" -eq 2 ]; [[ "${output}" == 'The `'"${subCmd}"'` requires '* ]]
   done
   RunGuestAgent put local-only
-  [ "${status}" -eq 2 ]; [ "${output}" = 'The `put` requires a local path and a guest path' ]
+  [ "${status}" -eq 2 ]; [ "${output}" = 'The `put` requires a local path and a guest path.' ]
   # Unknown commands and malformed psfile companions are reported once all three are set.
   guestAgentEnvArr=("${fullEnvArr[@]}")
   for subCmd in get exec-nowait bogus; do
     RunGuestAgent "${subCmd}" fixture-a fixture-b
-    [ "${status}" -eq 2 ]; [ "${output}" = "Unknown cmd ${subCmd}" ]
+    [ "${status}" -eq 2 ]; [ "${output}" = "Unknown cmd: ${subCmd}" ]
   done
   RunGuestAgent psfile fixture.ps1 --companion local.json
   [ "${status}" -eq 2 ]
@@ -545,7 +545,7 @@ RunGuestAgent() { RunWithOCMock "${guestAgentEnvArr[@]}" "${REAL_PYTHON}" "${hos
   guestAgentEnvArr+=(BSOD_TRIGGER_CONFIRM_TIMEOUT=1)
   STATUS_REPLY=running RunGuestAgent exec-crash 'C:\fixture\inert.exe'
   [ "${status}" -eq 124 ]
-  [ "${output}" = 'Crash command remained observable for 1s' ]
+  [ "${output}" = 'Crash command remained observable for 1s.' ]
   [ "$(grep -c -- '--timeout 5 fixture-ns_fixture-vm {"execute": "guest-exec-status"' "${OC_LOG}")" -ge 1 ]
 }
 
@@ -585,7 +585,7 @@ RunGuestAgent() { RunWithOCMock "${guestAgentEnvArr[@]}" "${REAL_PYTHON}" "${hos
   grep -qF -- '--timeout 10 fixture-ns_fixture-vm {"execute": "guest-ping"}' "${OC_LOG}"
   printf 'abc' > "${BATS_TMPDIR}/fixture.bin"
   RunGuestAgent put "${BATS_TMPDIR}/fixture.bin" 'C:\Temp\fixture.bin'
-  [ "${status}" -eq 0 ]; [ "${lines[-1]}" = 'Wrote 3 bytes -> C:\Temp\fixture.bin' ]
+  [ "${status}" -eq 0 ]; [ "${lines[-1]}" = 'Wrote 3 bytes: C:\Temp\fixture.bin' ]
   rm -f "${OC_LOG}"
   RunGuestAgent put "${BATS_TMPDIR}/missing.bin" 'C:\Temp\missing.bin'
   [ "${status}" -eq 1 ]; [[ "${output}" == *FileNotFoundError* ]]
