@@ -183,14 +183,14 @@ class GuestAgent:
         raised immediately.
         '''
         pid = self.LaunchProgram(path, args, timeout=300)
-        deadline = time.time() + pollTimeout
-        while (time.time() < deadline):
+        deadline = time.monotonic() + pollTimeout
+        while (time.monotonic() < deadline):
             try:
                 status = self.GetExecStatus(pid, timeout=300)
                 if status.get('exited'):
                     return ExitedResult(pid, status)
             except RuntimeError as err:
-                if ((deadline - time.time()) <= 10):
+                if ((deadline - time.monotonic()) <= 10):
                     raise RuntimeError(
                         'The `guest-exec` timed out waiting for '
                         f'pid {pid}: {err}'

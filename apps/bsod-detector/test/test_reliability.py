@@ -356,18 +356,30 @@ class FakeOC:
 class FakeClock:
     '''
     Deterministic replacement for the guest agent's time module: sleep()
-    advances time instantly.
+    advances both clocks instantly. The wall clock, time(), runs on its own
+    epoch and StepWallClock() moves it alone, as NTP or an operator can;
+    monotonic() never steps.
     '''
 
     def __init__(self):
         self.now = 1000.0
+        # Real wall and monotonic clocks have unrelated epochs.
+        self.wallOffset = 1_800_000_000.0
 
-    def Now(self):
-        '''Serve both time() and monotonic().'''
+    def Monotonic(self):
+        '''Serve monotonic().'''
         return self.now
 
+    def Wall(self):
+        '''Serve time(): monotonic() on the wall epoch, plus any steps.'''
+        return self.now + self.wallOffset
+
+    def StepWallClock(self, seconds):
+        '''Step time() alone by `seconds`; a negative step sets it back.'''
+        self.wallOffset += seconds
+
     def Sleep(self, seconds):
-        '''Advance the clock without waiting.'''
+        '''Advance both clocks without waiting.'''
         self.now += seconds
 
 
@@ -437,8 +449,8 @@ class GuestAgentExitTests(unittest.TestCase):
         self.SetAmbientEnviron({})
         self.clock = FakeClock()
         self.Patch(self.module, 'time', new=types.SimpleNamespace(
-            time=self.clock.Now,
-            monotonic=self.clock.Now,
+            time=self.clock.Wall,
+            monotonic=self.clock.Monotonic,
             sleep=self.clock.Sleep,
         ))
 
@@ -463,6 +475,25 @@ class GuestAgentExitTests(unittest.TestCase):
     def PatchAgent(self, name, **kwargs):
         '''Patch the GuestAgent attribute `name` for this test only.'''
         return self.Patch(self.module.GuestAgent, name, **kwargs)
+
+    def WallSteppedReplies(self, replies):
+        '''
+        Build a SendCommand side effect that serves `replies` in order. Each
+        is (wallStep, reply): the call steps the wall clock by `wallStep`
+        seconds, then raises `reply` if it is an exception or returns it. A
+        call beyond `replies` raises UnexpectedCall.
+        '''
+        queue = list(replies)
+
+        def Reply(qmpCommand, timeout):
+            if not queue:
+                raise UnexpectedCall(f'unexpected agent command: {qmpCommand}')
+            (wallStep, reply) = queue.pop(0)
+            self.clock.StepWallClock(wallStep)
+            if isinstance(reply, BaseException): raise reply
+            return reply
+
+        return Reply
 
     def PatchOpen(self, content):
         '''Serve `content` to the module's open() for this test only.'''
@@ -860,6 +891,67 @@ class GuestAgentExitTests(unittest.TestCase):
         result = self.module.GuestAgent().GuestExec('fixture.exe', [])
         self.assertEqual(result['message'], 'Waited 600s without exit.')
         self.assertEqual(self.clock.now, 1600.0)
+
+    def test_GuestExec_PollWindowIgnoresWallClockSteps(self):
+        '''
+        A wall-clock step during a status poll neither ends the poll window
+        early nor extends it.
+        '''
+        self.SetAmbientEnviron(explicitTarget)
+        guestAgent = self.module.GuestAgent()
+        sendCommand = self.PatchAgent('SendCommand')
+        exited = {'exited': True, 'exitcode': 0, 'out-data': B64('ok')}
+        sendCommand.side_effect = self.WallSteppedReplies([
+            (0, {'pid': 9}),
+            (3600, {'exited': False}),
+            (0, exited),
+        ])
+        self.assertEqual(
+            guestAgent.GuestExec('fixture.exe', []),
+            {'pid': 9, 'exitcode': 0, 'stdout': 'ok', 'stderr': ''},
+        )
+        # Set back a day, the window still closes after 600s (200 polls).
+        start = self.clock.now
+        sendCommand.side_effect = self.WallSteppedReplies([
+            (0, {'pid': 10}),
+            (-86400, {'exited': False}),
+            *([(0, {'exited': False})] * 199),
+        ])
+        timedOut = {
+            'pid': 10,
+            'timeout': True,
+            'message': 'Waited 600s without exit.',
+        }
+        self.assertEqual(guestAgent.GuestExec('fixture.exe', []), timedOut)
+        self.assertEqual(self.clock.now - start, 600.0)
+
+    def test_GuestExec_LastTenSecondsIgnoreWallClockSteps(self):
+        '''
+        A wall-clock step during a failed status poll changes neither whether
+        the error is retried nor when it is raised.
+        '''
+        self.SetAmbientEnviron(explicitTarget)
+        guestAgent = self.module.GuestAgent()
+        sendCommand = self.PatchAgent('SendCommand')
+        exited = {'exited': True, 'exitcode': 0, 'out-data': B64('ok')}
+        # Stepped past the window, an early error is still retried.
+        sendCommand.side_effect = self.WallSteppedReplies([
+            (0, {'pid': 11}),
+            (3600, RuntimeError('blip')),
+            (0, exited),
+        ])
+        self.assertEqual(
+            guestAgent.GuestExec('fixture.exe', []),
+            {'pid': 11, 'exitcode': 0, 'stdout': 'ok', 'stderr': ''},
+        )
+        # Set back an hour, an error with 10s left is still raised at once.
+        sendCommand.side_effect = self.WallSteppedReplies([
+            (0, {'pid': 12}),
+            (-3600, RuntimeError('blip')),
+        ])
+        lastPollError = '^The `guest-exec` timed out waiting for pid 12: blip$'
+        with self.assertRaisesRegex(RuntimeError, lastPollError):
+            guestAgent.GuestExec('fixture.exe', [], pollTimeout=10)
 
     def test_PrintExecResult_RelaysOutputTimeoutAndMissingExitCode(self):
         noExitCode = 'Guest command did not report an exit code.\n'
