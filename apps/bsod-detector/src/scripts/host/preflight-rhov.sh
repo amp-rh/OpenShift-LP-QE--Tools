@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fail-closed RHOV preflight validation before crash injection and watcher
 # Verifies: cluster permissions, VM/VMI state, storage configuration, recovery image capability
-# Produces metadata.json consumed by watch-crash.sh and extract--guest-os--crash-info.sh
+# Produces metadata.json consumed by bsod-watcher.sh and extract--guest-os--crash-info.sh
 # Side effects: temporary probe pod; missing evidence and memory-dump PVCs are created. In the guest it
 # uploads and runs the read-only validate-crash-settings.ps1 with crash-control.json (C:\Windows\Temp);
 # with --require-trigger the validator also stages the latest NotMyFault. No VM lifecycle, registry,
@@ -25,8 +25,11 @@ typeset -A cfgArr=(
     [memoryPvc]="${BSOD_DET__MEMORY__DUMP_PVC:-}" [evidenceRoot]="${BSOD_DET__EVIDENCE__MOUNT:-}"
     [evidenceKind]="${BSOD_EVIDENCE_VOLUME_KIND:-}" [evidenceId]="${BSOD_DET__EVIDENCE__STORAGE_ID:-}"
     [evidenceSize]="${BSOD_DET__EVIDENCE__STORAGE_SIZE:-200Gi}" [guestAgentBin]="${BSOD_DET__GUEST_AGENT__BIN:-}"
-    [validatorScript]="${BSOD_DET__VALIDATE__CRASH_SETTINGS:-${BSOD_DET__CONFIGURE__DUMPS:-${appDir}/src/scripts/guest/validate-crash-settings.ps1}}"
-    [crashControlFile]="${BSOD_DET__CRASH_CONTROL__FILE:-${appDir}/src/data/crash-control.json}"
+    # Left empty unless overridden here -- the real default is resolved by FindFile() below (after
+    # Die exists), which searches guest/host/bsod-pipeline/data instead of hardcoding which one
+    # each file lives in.
+    [validatorScript]="${BSOD_DET__VALIDATE__CRASH_SETTINGS:-${BSOD_DET__CONFIGURE__DUMPS:-}}"
+    [crashControlFile]="${BSOD_DET__CRASH_CONTROL__FILE:-}"
     [guestCtlFile]='C:\Windows\Temp\crash-control.json'
 )
 typeset -A flagArr=(
@@ -43,6 +46,24 @@ function Die () {
     : "preflight-rhov: ERROR: [${phase}] $*"
     false
 }
+# Searches the four canonical source directories instead of hardcoding which one a file lives in --
+# resilient to files moving between guest/host/bsod-pipeline/data (this repo has already reorganized
+# more than once: guest-agent.py -> bridge--host-guest.py, watch-crash.sh -> bsod-watcher.sh).
+function FindFile () {
+    typeset name="${1:?}"; (($#)) && shift
+    typeset -a hits=()
+    while IFS= read -r -d '' hit; do hits+=("${hit}"); done < <(
+        find "${appDir}/src/scripts/guest" "${appDir}/src/scripts/host" "${appDir}/src/scripts/bsod-pipeline" "${appDir}/src/data" \
+            -maxdepth 1 -name "${name}" -print0 2>/dev/null
+    )
+    case "${#hits[@]}" in
+        1) printf '%s\n' "${hits[0]}" ;;
+        0) Die "required file not found under guest/host/bsod-pipeline/data: ${name}" ;;
+        *) Die "ambiguous file name present in more than one directory: ${name} (${hits[*]})" ;;
+    esac
+}
+[[ -n "${cfgArr[validatorScript]}" ]] || cfgArr[validatorScript]="$(FindFile validate-crash-settings.ps1)"
+[[ -n "${cfgArr[crashControlFile]}" ]] || cfgArr[crashControlFile]="$(FindFile crash-control.json)"
 function ValidName () {
     typeset value="${1:?}"; (($#)) && shift
     typeset label="${1:?}"; (($#)) && shift
@@ -143,7 +164,7 @@ for ((i = 0; i < ${#cfgRuleArr[@]}; i += 3)); do
 done
 for item in ns:namespace vm:VM snapClass:snapshot-class memoryPvc:memory-dump-PVC; do ValidName "${cfgArr[${item%%:*}]}" "${item#*:}"; done
 [[ -n "${BSOD_DET__CONFIGURE__DUMPS:-}" && -z "${BSOD_DET__VALIDATE__CRASH_SETTINGS:-}" ]] && : 'preflight-rhov: WARN: BSOD_DET__CONFIGURE__DUMPS is deprecated; set BSOD_DET__VALIDATE__CRASH_SETTINGS instead'
-typeset -a guestAgentArr=(python3 "${srcDir}/guest-agent.py")
+typeset -a guestAgentArr=(python3 "$(FindFile bridge--host-guest.py)")
 [[ -z "${cfgArr[guestAgentBin]}" ]] || guestAgentArr=("${cfgArr[guestAgentBin]}")
 
 phase=local-inputs
@@ -154,23 +175,37 @@ for item in get download; do
 done
 
 phase=evidence-storage
-[[ -d "${cfgArr[evidenceRoot]}" && ! -L "${cfgArr[evidenceRoot]}" ]] || Die "evidence mount must be an existing non-symlink directory: ${cfgArr[evidenceRoot]}"
+# evidenceRoot no longer has to be a dedicated, pre-mounted filesystem (no privileged one-time
+# `mount` required): a plain directory is enough, as long as it has enough free space. preflight
+# only checks it here -- the caller (e.g. bsod-runner.sh) is responsible for `mkdir -p`'ing it
+# before invoking preflight, since preflight must not have side effects on failure paths that run
+# ahead of the caller's own directory-creation step. Then use `findmnt -T`
+# (target-containing-mount, works for any path) instead of `-M` (exact-mount-point-only) so we
+# still learn the real filesystem type and free space of whatever backs this path, without
+# requiring evidenceRoot itself to be that mount's exact target.
+[[ -d "${cfgArr[evidenceRoot]}" && ! -L "${cfgArr[evidenceRoot]}" ]] || Die "evidence directory must already exist and not be a symlink: ${cfgArr[evidenceRoot]}"
 cfgArr[evidenceRoot]="$(realpath -e "${cfgArr[evidenceRoot]}")"
 typeset identityMarker="${cfgArr[evidenceRoot]}/.bsod-storage-identity"
 if [[ -f "${identityMarker}" && ! -L "${identityMarker}" && "$(<"${identityMarker}")" == "${cfgArr[evidenceId]}" ]]; then
     : 'preflight-rhov: evidence storage validated (identity marker present, test mode)'
     isTestMode=1
 fi
-# The mount record is kept as jq-validated JSON; it becomes the metadata evidenceMount object.
+# The filesystem record is kept as jq-validated JSON; it becomes the metadata evidenceMount object
+# (schema unchanged: target/source/fsType/device).
 if ((isTestMode)); then
     evidenceMount="$(jq -cn --arg target "${cfgArr[evidenceRoot]}" '{target:$target,source:"test-volume",fsType:"ext4",device:"test-device"}')"
 else
-    mountJson="$(RunTimed 10 findmnt -J -M "${cfgArr[evidenceRoot]}" -o TARGET,SOURCE,FSTYPE,MAJ:MIN)" || Die "${cfgArr[evidenceRoot]} is not a distinct mount point"
-    evidenceMount="$(jq -ce '.filesystems[0] | {target,source,fsType:.fstype,device:.["maj:min"]} | select(all(.[]; type == "string"))' <<<"${mountJson}")" || Die 'findmnt returned an incomplete mount record'
-    jq -e --arg root "${cfgArr[evidenceRoot]}" '.target == $root and .target != "/"' <<<"${evidenceMount}" 1> /dev/null || Die 'evidence root must be the exact target of a distinct non-root mount'
+    mountJson="$(RunTimed 10 findmnt -J -b -T "${cfgArr[evidenceRoot]}" -o TARGET,SOURCE,FSTYPE,MAJ:MIN,AVAIL)" || Die "${cfgArr[evidenceRoot]} is not on a known filesystem"
+    evidenceMount="$(jq -ce '.filesystems[0] | {target,source,fsType:.fstype,device:.["maj:min"]} | select(all(.[]; type == "string"))' <<<"${mountJson}")" || Die 'findmnt returned an incomplete filesystem record'
     mountFs="$(jq -r .fsType <<<"${evidenceMount}")"
     case "${mountFs}" in (overlay|tmpfs|ramfs|rootfs) Die "ephemeral evidence filesystem is forbidden: ${mountFs}";; esac
     [[ "${cfgArr[evidenceKind]}" != network || "${mountFs}" =~ ^(nfs|nfs4|cifs|ceph|glusterfs|fuse\..+)$ ]] || Die "network evidence kind requires a network filesystem, got ${mountFs}"
+    # Memory dumps alone can exceed 16GiB; guard against a plain (non-dedicated) directory running
+    # out of room mid-run. Override with BSOD_DET__EVIDENCE__MIN_FREE_GIB if the default is wrong.
+    typeset availBytes=''; availBytes="$(jq -r '.filesystems[0].avail // empty' <<<"${mountJson}")"
+    typeset -i minFreeBytes=$(( ${BSOD_DET__EVIDENCE__MIN_FREE_GIB:-20} * 1024 * 1024 * 1024 ))
+    [[ "${availBytes}" =~ ^[0-9]+$ ]] || Die "findmnt did not report free space for ${cfgArr[evidenceRoot]}"
+    ((availBytes >= minFreeBytes)) || Die "insufficient free space at evidence root ${cfgArr[evidenceRoot]}: ${availBytes} bytes available, need >= ${minFreeBytes} bytes (override with BSOD_DET__EVIDENCE__MIN_FREE_GIB)"
 fi
 # Fast-fail on bad evidence PVC name before contacting cluster further. Its existence check and
 # auto-creation happen later, once storageClass is known from the guest disk.
@@ -199,7 +234,7 @@ metaArr[launcherPod]="$(oc --request-timeout=30s get pod -n "${cfgArr[ns]}" -l "
 metaArr[domain]="${cfgArr[ns]}_${cfgArr[vm]}"
 oc --request-timeout=30s exec -n "${cfgArr[ns]}" "${metaArr[launcherPod]}" -- virsh dumpxml "${metaArr[domain]}" > "${xmlFile}" || Die 'cannot read libvirt domain XML for disk/PVC correlation'
 typeset -a mapArgArr=(--vmi-json "${vmiFile}" --domain-xml "${xmlFile}"); [[ -z "${cfgArr[diskTarget]}" ]] || mapArgArr+=(--target "${cfgArr[diskTarget]}")
-typeset mapping=''; mapping="$(RunTimed 15 python3 "${srcDir}/reliability.py" map-disk "${mapArgArr[@]}")" || Die 'selected libvirt target does not map uniquely to a VMI PVC/DataVolume'
+typeset mapping=''; mapping="$(RunTimed 15 python3 "$(FindFile reliability.py)" map-disk "${mapArgArr[@]}")" || Die 'selected libvirt target does not map uniquely to a VMI PVC/DataVolume'
 for key in guestPvc diskTarget diskName; do
     metaArr[${key}]="$(jq -er --arg key "${key}" '.[$key] | strings' <<<"${mapping}")" || Die "disk mapping has no ${key}"
 done
@@ -243,7 +278,7 @@ phase=recovery-image
 probePod="bsod-probe-$(printf '%s' "${cfgArr[runId],,}" | tr -cd 'a-z0-9-' | cut -c1-35)-$$"
 isProbeCreated=1
 jq -n --arg name "${probePod}" --arg ns "${cfgArr[ns]}" --arg image "${cfgArr[recoveryImage]}" \
-  '{apiVersion:"v1",kind:"Pod",metadata:{name:$name,namespace:$ns},spec:{restartPolicy:"Never",automountServiceAccountToken:false,containers:[{name:"probe",image:$image,command:["/bin/bash","-ceu","command -v guestfish; command -v bash; guestfish --version"],securityContext:{allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,capabilities:{drop:["ALL"]}}}]}}' |
+  '{apiVersion:"v1",kind:"Pod",metadata:{name:$name,namespace:$ns},spec:{restartPolicy:"Never",automountServiceAccountToken:false,containers:[{name:"probe",image:$image,command:["/bin/bash","-ceu","command -v guestfish; command -v bash; guestfish --version"],securityContext:{allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,runAsNonRoot:true,seccompProfile:{type:"RuntimeDefault"},capabilities:{drop:["ALL"]}}}]}}' |
   oc --request-timeout=30s apply -f - 1> /dev/null || Die 'cannot create recovery-image capability probe'
 typeset probeState=''; AwaitPhase probeState pod "${probePod}" Succeeded Failed 2
 case "${probeState}" in
@@ -254,7 +289,7 @@ esac
 Cleanup
 
 phase=guest
-export BSOD_DET__NAMESPACE="${cfgArr[ns]}" BSOD_DET__VM__NAME="${cfgArr[vm]}" BSOD_DET__POD__NAME="${metaArr[launcherPod]}" BSOD_DET__DOMAIN__NAME="${metaArr[domain]}"
+export BSOD_DET__NS="${cfgArr[ns]}" BSOD_DET__VM__NAME="${cfgArr[vm]}" BSOD_DET__POD__NAME="${metaArr[launcherPod]}"
 # The QEMU guest agent is installed and checked in the golden image (golden-image-pre-reboot.ps1
 # installs it, golden-image-post-reboot.ps1 refuses to seal without it). There is no bootstrap:
 # installing the agent needs a responding agent, so an unresponsive agent is a golden-image problem.
@@ -297,7 +332,7 @@ typeset inventory=''; inventory="$(RunTimed 60 "${guestAgentArr[@]}" exec powers
 inventory="$(jq -cse 'select(length == 1) | .[0] | if . == null then [] else . end | select(type == "array" and all(.[]; (.path|type)=="string" and (.size|type)=="number" and (.mtime|type)=="number"))' <<<"${inventory}")" || Die 'guest dump inventory is invalid'
 
 phase=metadata
-# Schema version 2: defines all fields expected by watch-crash.sh and extract--guest-os--crash-info.sh.
+# Schema version 2: defines all fields expected by bsod-watcher.sh and extract--guest-os--crash-info.sh.
 # String fields come from metaArr through $ARGS.named; jq refuses to write a document with a missing top-level field.
 metaArr+=([runId]="${cfgArr[runId]}" [outputDir]="${cfgArr[outDir]}" [namespace]="${cfgArr[ns]}" [vm]="${cfgArr[vm]}"
     [memoryDumpPvc]="${cfgArr[memoryPvc]}" [snapshotClass]="${cfgArr[snapClass]}" [recoveryImage]="${cfgArr[recoveryImage]}"
