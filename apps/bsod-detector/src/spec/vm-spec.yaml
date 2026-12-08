@@ -30,9 +30,9 @@ spec:
     spec:
       domain:
         cpu:
-          cores: 8
-          sockets: 1
-          threads: 1
+          cores: ${CPU_CORES}
+          sockets: ${CPU_SOCKETS}
+          threads: ${CPU_THREADS}
         devices:
           disks:
           - bootOrder: 1
@@ -64,15 +64,15 @@ spec:
             efi:
               secureBoot: false
         # RAM is set via resources.requests.memory, not domain.memory.guest -- setting both to the
-        # same value left too little headroom for an 8-vCPU VM with this many devices (16 PCIe root
-        # ports, 2x virtio-blk, virtio-net, virtio-scsi, balloon, EFI+SMM) and the pod got OOMKilled
-        # ~2 minutes into an actual crash. With memory.guest absent, KubeVirt treats requests.memory
+        # same value left too little headroom for a VM with this many devices (16 PCIe root ports,
+        # 2x virtio-blk, virtio-net, virtio-scsi, balloon, EFI+SMM) and the pod got OOMKilled ~2
+        # minutes into an actual crash. With memory.guest absent, KubeVirt treats requests.memory
         # as the guest's RAM size and computes its own overhead on top -- no limits.memory is set
         # either, so there's no hard OOM ceiling. Verified safe across two real crash+memory-dump
         # extraction cycles with this exact config.
         resources:
           requests:
-            memory: 16Gi
+            memory: ${VM_MEMORY}
       networks:
       - name: nic-0
         pod: {}
