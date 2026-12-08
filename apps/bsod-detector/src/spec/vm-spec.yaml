@@ -33,8 +33,6 @@ spec:
           cores: 8
           sockets: 1
           threads: 1
-        memory:
-          guest: 16Gi
         devices:
           disks:
           - bootOrder: 1
@@ -47,6 +45,12 @@ spec:
           interfaces:
           - masquerade: {}
             name: nic-0
+          # Declared statically (not hotplugged) so Windows can signal a BSOD to QEMU: this
+          # cluster's QEMU build (10.1.0) only has the ISA-bus pvpanic device (no pvpanic-pci),
+          # and ISA hotplug is unsupported on Q35 -- bsod-runner.sh's old runtime `device_add`
+          # attempt could never succeed either way, hence declaring it here instead.
+          panicDevices:
+          - model: isa
         features:
           acpi: {}
           hyperv:
@@ -59,10 +63,15 @@ spec:
           bootloader:
             efi:
               secureBoot: false
+        # RAM is set via resources.requests.memory, not domain.memory.guest -- setting both to the
+        # same value left too little headroom for an 8-vCPU VM with this many devices (16 PCIe root
+        # ports, 2x virtio-blk, virtio-net, virtio-scsi, balloon, EFI+SMM) and the pod got OOMKilled
+        # ~2 minutes into an actual crash. With memory.guest absent, KubeVirt treats requests.memory
+        # as the guest's RAM size and computes its own overhead on top -- no limits.memory is set
+        # either, so there's no hard OOM ceiling. Verified safe across two real crash+memory-dump
+        # extraction cycles with this exact config.
         resources:
           requests:
-            memory: 16Gi
-          limits:
             memory: 16Gi
       networks:
       - name: nic-0
@@ -72,15 +81,9 @@ spec:
           name: ${VM_NAME}-root-disk
         name: ${VM_NAME}-root-disk
       - cloudInitNoCloud:
-          userData: |
-            #cloud-config
-            runcmd:
-              - powershell -Command "reg add 'HKLM\SYSTEM\CurrentControlSet\Control\CrashControl' /v CrashDumpEnabled /t REG_DWORD /d 1 /f"
-              - powershell -Command "reg add 'HKLM\SYSTEM\CurrentControlSet\Control\CrashControl' /v DumpFile /t REG_SZ /d C:\MEMORY.DMP /f"
-              - powershell -Command "reg add 'HKLM\SYSTEM\CurrentControlSet\Control\CrashControl' /v Overwrite /t REG_DWORD /d 1 /f"
-              - powershell -Command "reg add 'HKLM\SYSTEM\CurrentControlSet\Control\CrashControl' /v AutoReboot /t REG_DWORD /d 0 /f"
+          # Rendered content lives in cloudinit-secret.yaml -- inline userData has a 2048-byte
+          # limit that this script (registry tweaks + sconfig disable + SSH key import) exceeds.
+          # NB: the field is `secretRef`, not `userDataSecretRef`, despite its description text.
+          secretRef:
+            name: ${VM_NAME}-cloudinit
         name: cloudinitdisk
-      - memoryDump:
-          claimName: ${VM_NAME}-memdump
-          hotpluggable: true
-        name: ${VM_NAME}-memdump
