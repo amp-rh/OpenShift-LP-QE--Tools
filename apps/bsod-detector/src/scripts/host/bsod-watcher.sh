@@ -39,10 +39,10 @@ typeset -A cfgArr=(
     [preflightTimeout]="${BSOD_DET__TIMEOUT__PREFLIGHT:-${BSOD_DET__PREFLIGHT__TIMEOUT:-300}}"  # (BSOD_DET__PREFLIGHT__TIMEOUT)
     [captureTimeout]="${BSOD_DET__TIMEOUT__CAPTURE:-${BSOD_DET__CAPTURE__TIMEOUT:-300}}"        # (BSOD_DET__CAPTURE__TIMEOUT)
     [memoryTimeout]="${BSOD_DET__TIMEOUT__MEMORY:-${BSOD_MEMORY_CAPTURE_TIMEOUT:-1800}}"        # (BSOD_MEMORY_CAPTURE_TIMEOUT)
-    # Helper override (tests); BSOD_DET__GUEST_AGENT__BIN likewise replaces guest-agent.py below.
+    # Helper override (tests); BSOD_DET__GUEST_AGENT__BIN likewise replaces bridge--host-guest.py below.
     [hostSignalsBin]="${BSOD_DET__HOST_SIGNALS__BIN:-${scriptDir}/collect-host-signals.sh}"
 )
-typeset -a guestAgentArr=(python3 "${scriptDir}/guest-agent.py")
+typeset -a guestAgentArr=(python3 "${scriptDir}/bridge--host-guest.py")
 [[ -z "${BSOD_DET__GUEST_AGENT__BIN:-}" ]] || guestAgentArr=("${BSOD_DET__GUEST_AGENT__BIN}")
 
 # Run state, set while the watcher runs.
@@ -233,9 +233,9 @@ function PrepareRun () {
         ReadMetadata
     fi
     [[ "${metaArr[namespace]}" == "${cfgArr[ns]}" && "${metaArr[vm]}" == "${cfgArr[vm]}" ]] || Die 'metadata target does not match watcher target'
-    # Consumed by guest-agent.py.
-    export BSOD_DET__NAMESPACE="${cfgArr[ns]}" BSOD_DET__VM__NAME="${cfgArr[vm]}" \
-        BSOD_DET__POD__NAME="${metaArr[launcherPod]}" BSOD_DET__DOMAIN__NAME="${metaArr[domain]}"
+    # Consumed by bridge--host-guest.py.
+    export BSOD_DET__NS="${cfgArr[ns]}" BSOD_DET__VM__NAME="${cfgArr[vm]}" \
+        BSOD_DET__POD__NAME="${metaArr[launcherPod]}"
     mkdir -p "${outDir}"; chmod 0700 "${outDir}"
     stageErrors="${outDir}/stage-errors.jsonl"; : > "${stageErrors}"; chmod 0600 "${stageErrors}"
     pipelineLog="${outDir}/watcher.log"; : > "${pipelineLog}"; chmod 0600 "${pipelineLog}"
@@ -378,6 +378,19 @@ function DownloadMemoryDump () {
     typeset target="${1:?}"
     typeset exportName="bsod-memdump-${runId,,}"; exportName="${exportName:0:63}"; exportName="${exportName%-}"
     typeset -i downloadPid=0 downloadStatus=0
+    # Sweep for stale VirtualMachineExports left on this PVC by some earlier, incomplete run (interrupted
+    # before reaching its own DeleteCreatedExport) -- not something this run itself created, since a
+    # completed run always cleans up its own export. A leftover export can keep the PVC claimed and
+    # block a fresh export from this run reaching Ready, so clear any out before creating a new one.
+    typeset staleExports='' staleName=''
+    staleExports="$(oc --request-timeout=30s get virtualmachineexport -n "${cfgArr[ns]}" -o json 2>/dev/null |
+        jq -r --arg pvc "${metaArr[memoryDumpPvc]}" '.items[] | select(.spec.source.name == $pvc) | .metadata.name' || true)"
+    if [[ -n "${staleExports}" ]]; then
+        Log "cleaning up stale VirtualMachineExport(s) on PVC ${metaArr[memoryDumpPvc]}: ${staleExports}"
+        while IFS= read -r staleName; do
+            oc --request-timeout=30s delete virtualmachineexport "${staleName}" -n "${cfgArr[ns]}" --ignore-not-found >>"${pipelineLog}" 2>&1 || true
+        done <<<"${staleExports}"
+    fi
     # `create`, not `apply`: an export of that name that already exists is not this run's, so it is neither changed nor deleted.
     # Only a successful create returns the UID that DeleteCreatedExport requires.
     createdExport="${exportName}"
@@ -397,7 +410,11 @@ function DownloadMemoryDump () {
         return 1
     fi
     Log 'downloading memory dump via virtctl vmexport (unlimited, no hard timeout)...'
-    virtctl vmexport download "${exportName}" -n "${cfgArr[ns]}" --output "${target}" --format gzip --insecure --keep-vme >>"${pipelineLog}" 2>&1 &
+    # --port-forward tunnels the download through the API server directly to the export pod, bypassing
+    # the OpenShift Router (and its HAProxy `timeout server 30s` default on the virt-exportproxy Route)
+    # entirely -- the external-route path this previously used was dying with "unexpected EOF" right
+    # around that 30s mark on this cluster's slower/jitterier storage backend.
+    virtctl vmexport download "${exportName}" -n "${cfgArr[ns]}" --output "${target}" --format gzip --port-forward --insecure --keep-vme >>"${pipelineLog}" 2>&1 &
     downloadPid=$!
     while kill -0 "${downloadPid}" 2>/dev/null; do
         sleep 30
@@ -520,73 +537,15 @@ function WaitForDumpMonitor () {
     fi
 }
 
-# ==== Phase: respond (event logs, stop and recovery) ====
-# shellcheck disable=SC2034 # resultRef is a nameref to the caller's variable.
-function EvtxSizes () {
-    # EvtxSizes SECONDS KILL_GRACE RESULT_VAR: one probe reads the System.evtx and Application.evtx lengths; timeout(1) sends TERM
-    # after SECONDS and KILL after KILL_GRACE more. Valid only when the probe succeeds and prints exactly two positive integers:
-    # then RESULT_VAR is `SYSTEM_BYTES APPLICATION_BYTES`; otherwise returns 1 with the reason in RESULT_VAR. Transport, as before:
-    # oc exec of powershell.exe in the virt-launcher pod (where this script also runs virsh), not in the Windows guest.
-    typeset -i seconds="${1:?}"; (($#)) && shift
-    typeset -i killGrace="${1:?}"; (($#)) && shift
-    typeset -n resultRef="${1:?}"; (($#)) && shift
-    typeset logDir='C:\Windows\System32\winevt\Logs' psCommand='' output=''
-    typeset -i probeStatus=0
-    resultRef='no time left for a bounded probe'
-    ((seconds > 0 && killGrace > 0)) || return 1
-    psCommand="'{0} {1}' -f (Get-Item -LiteralPath '${logDir}\System.evtx' -ErrorAction Stop).Length,"
-    psCommand+=" (Get-Item -LiteralPath '${logDir}\Application.evtx' -ErrorAction Stop).Length"
-    output="$(timeout --signal=TERM --kill-after="${killGrace}" "${seconds}" oc --request-timeout="${seconds}s" exec -n "${cfgArr[ns]}" \
-        "${metaArr[launcherPod]}" -- powershell.exe -NoProfile -Command "${psCommand}" 2>>"${pipelineLog}")" ||
-        { probeStatus=$?; resultRef="size probe failed or timed out (exit ${probeStatus})"; return 1; }
-    resultRef='size probe did not print two positive integer lengths'
-    [[ "${output}" =~ ^[[:space:]]*([1-9][0-9]*)[[:space:]]+([1-9][0-9]*)[[:space:]]*$ ]] || return 1
-    resultRef="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
-    return 0
-}
-function WaitForEventLogs () {
-    # Best effort; always returns 0, so the response continues with StopVMAndRecover. Within a 600s budget, samples both event log
-    # sizes (EvtxSizes) nominally every 5s until they stay unchanged for a quiet window of over 10s: a valid sample equal to the
-    # baseline whose probe starts more than 10 whole SECONDS after the probe that set the baseline ended (so over 10s of real time;
-    # probe time never counts as quiet time). Each changed sample becomes the new baseline; a failed or invalid sample discards it
-    # (consecutive identical failures are logged once). Every probe, including its kill grace, and every pause is clamped to the
-    # time left. Unchanged sizes are only a heuristic: they do not prove that Windows has flushed the logs.
-    typeset -i budget=600 quietWindow=10 pollInterval=5 probeCap=30 killGrace=5
-    typeset -i deadline=$((SECONDS + budget)) left=0 probeSeconds=0 probeStart=0 baselineAt=0 pause=0 validCount=0 invalidCount=0
-    typeset sample='' baseline='' lastFailure=''
-    Log "waiting up to ${budget}s for the Windows event log sizes to stay unchanged for over ${quietWindow}s (best effort)..."
-    while true; do
-        left=$((deadline - SECONDS)); ((left > killGrace)) || break
-        probeSeconds=$((left - killGrace)); ((probeSeconds <= probeCap)) || probeSeconds=${probeCap}
-        probeStart=${SECONDS}
-        if EvtxSizes "${probeSeconds}" "${killGrace}" sample; then
-            validCount=$((validCount + 1)); lastFailure=''
-            if [[ "${sample}" != "${baseline}" ]]; then
-                Log "event logs: ${baseline:+sizes changed; }new baseline System ${sample% *} bytes, Application ${sample#* } bytes"
-                baseline="${sample}"; baselineAt=${SECONDS}
-            elif ((probeStart - baselineAt > quietWindow)); then
-                Log "event log sizes unchanged for over ${quietWindow}s (System: ${sample% *} bytes, Application: ${sample#* } bytes)" \
-                    '— not proof that the logs were flushed'
-                return 0
-            fi
-        else
-            invalidCount=$((invalidCount + 1)); baseline=''
-            [[ "${sample}" == "${lastFailure}" ]] || Log "event logs: invalid sample — ${sample}"
-            lastFailure="${sample}"
-        fi
-        pause=$((probeStart + pollInterval - SECONDS)); left=$((deadline - SECONDS))
-        ((pause <= left)) || pause=${left}
-        ((pause <= 0)) || sleep "${pause}"
-    done
-    if ((validCount == 0)); then
-        Log "WARN: no valid event log size sample within ${budget}s (${invalidCount} failed or invalid; last: ${lastFailure:-none})" \
-            '— proceeding to stop the VM'
-    else
-        Log "WARN: event log sizes did not stay unchanged for over ${quietWindow}s within ${budget}s (${validCount} valid," \
-            "${invalidCount} failed or invalid samples) — proceeding to stop the VM"
-    fi
-    true
-}
+# ==== Phase: respond (stop and recovery) ====
+# Event-log readiness is not something to wait for here: once on_crash=preserve pauses the domain,
+# the guest CPU is frozen and cannot respond to any live probe (oc exec/PowerShell), so a wait loop
+# like this can never succeed -- it would just burn its whole budget every run. There is also nothing
+# to wait FOR: a BSOD/bugcheck is an instant, total OS halt, not a graceful shutdown, so System.evtx
+# and Application.evtx are already in their final state the moment the crash happens. The actual
+# extraction reads them directly off the guest disk offline (StopVMAndRecover -> guestfish copy-out
+# of /Windows/System32/winevt/Logs/{System,Application}.evtx and /pagefile.sys -> MEMORY.DMP), which
+# does not depend on this step at all.
 function ReleaseProbe () {
     # ReleaseProbe DEADLINE oc-get-args...: `oc get` in the VM namespace within the time left before DEADLINE (a SECONDS value);
     # returns 124 without a request when no time is left.
@@ -642,7 +601,6 @@ function CrashResponse () {
     Log "corroborated crash/freeze detected (domstate=${state})"
     CaptureCrashEvidence "${state}"
     WaitForDumpMonitor
-    WaitForEventLogs
     StopVMAndRecover
 }
 
