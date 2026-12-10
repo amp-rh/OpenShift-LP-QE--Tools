@@ -1,13 +1,13 @@
 #!/usr/bin/env bats
 # bsod-watcher.sh, offline: the watcher's own functions run here against a fake clock and mocked commands; no cluster, VM, crash
 # trigger or memory dump is involved. Covered: the crash response from the dump monitor to the evidence summary (CrashResponse and
-# StopVMAndRecover, with mocked `oc`, `virtctl`, extractor and summary writer, including the 10s stabilization pause), the memory
-# dump download and the cleanup of the VirtualMachineExport the run created (DownloadMemoryDump), and the --help and
-# unknown-argument handling of the script itself. The startup and arming tests run the whole script instead, with mocked commands
-# and the real 1 s pause of Arm: without bridge--host-guest.py next to it the watcher stops before any command; with it, the
-# arming ping runs the bridge on the target of synthetic preflight metadata and the watcher stops before it arms. They use copies
-# of the watcher next to an inert file at the bridge's path, and the shipped watcher next to the real bridge (skipped while the
-# bridge is not in this tree).
+# StopVMAndRecover, with mocked `oc`, `virtctl`, extractor and summary writer, including the 10s stabilization pause and the bounded
+# extraction), the memory dump download and the cleanup of the VirtualMachineExport the run created (DownloadMemoryDump), and the
+# --help and unknown-argument handling of the script itself. The startup and arming tests run the whole script instead, with
+# mocked commands and the real 1 s pause of Arm: without bridge--host-guest.py next to it the watcher stops before any command;
+# with it, an invalid timeout setting stops it before preflight, and otherwise the arming ping runs the bridge on the target of
+# synthetic preflight metadata and the watcher stops before it arms. They use copies of the watcher next to an inert file at the
+# bridge's path, and the shipped watcher next to the real bridge (skipped while the bridge is not in this tree).
 
 load test-helper
 
@@ -121,9 +121,11 @@ exit "${MOCK_DOWNLOAD_STATUS:?}"
 EOF
   cat > "${MOCK_DIR}/host/extract--guest-os--crash-info.sh" <<'EOF'
 #!/usr/bin/env bash
-# Mock offline extractor: records its arguments, reports its exit status on STDERR and exits with MOCK_EXTRACT_STATUS.
+# Mock offline extractor: records its arguments, sleeps MOCK_EXTRACT_SLEEP seconds, reports its exit status on STDERR and exits
+# with MOCK_EXTRACT_STATUS.
 set -euo pipefail; shopt -s inherit_errexit
 printf 'extract %s\n' "$*" >> "${MOCK_DIR}/calls"
+sleep "${MOCK_EXTRACT_SLEEP:-0}"
 echo "mock extractor: exiting with status ${MOCK_EXTRACT_STATUS:?}" >&2
 exit "${MOCK_EXTRACT_STATUS}"
 EOF
@@ -263,11 +265,14 @@ EOF
 }
 
 # RunResponse EXTRACT_STATUS FUNCTION ARG...: runs the watcher function with the stop and recovery mocks and that extractor exit
-# status; its output is printed so that a failing test shows the watcher log.
+# status; extractSleep (default 0) and recoveryTimeout (default: the watcher's own) select the mock extractor's delay and
+# BSOD_DET__TIMEOUT__RECOVERY. Its output is printed so that a failing test shows the watcher log.
 RunResponse() {
   typeset extractStatus="${1:?}"; (($#)) && shift
+  typeset -a envArr=(MOCK_EXTRACT_STATUS="${extractStatus}" MOCK_EXTRACT_SLEEP="${extractSleep:-0}")
+  [[ -z "${recoveryTimeout:-}" ]] || envArr+=(BSOD_DET__TIMEOUT__RECOVERY="${recoveryTimeout}")
   rm -f "${MOCK_DIR}/result" "${MOCK_DIR}/unexpected"
-  run env MOCK_EXTRACT_STATUS="${extractStatus}" bash "${driver}" recovery "$@"
+  run env "${envArr[@]}" bash "${driver}" recovery "$@"
   printf '%s\n' "${output}"
   true
 }
@@ -325,16 +330,17 @@ RunArm() {
   unset "${!BSOD_DET__@}"
   run env PATH="${MOCK_BIN}/arm:${MOCK_BIN}:${PATH}" TMPDIR="${BATS_TMPDIR}" MOCK_PING_STATUS="${pingStatus}" \
     BSOD_DET__TIMEOUT__ARMED=60 "$@" bash "${dir}/bsod-watcher.sh" --ns synthetic-ns --vm synthetic-vm --out "${outDir}" \
-    --metadata "${BATS_TMPDIR}/metadata.json" --run-id synthetic-run
+    --metadata "${BATS_TMPDIR}/metadata.json" --run-id synthetic-run --ready-file "${outDir}/watcher-ready"
   printf '%s\n' "${output}"
   true
 }
 
-# AssertStoppedBeforeArming STAGE_ERROR [mocked|real]: the watcher exited 1 with that one preflight stage error and ran no
-# unexpected command. With the mocked python3 (the default), the evidence summary writer ran last; with the real one, it wrote
-# the evidence summary.
+# AssertStoppedBeforeArming STAGE_ERROR [mocked|real]: the watcher exited 1 with that one preflight stage error, published no
+# readiness (no --ready-file) and ran no unexpected command. With the mocked python3 (the default), the evidence summary writer
+# ran last; with the real one, it wrote the evidence summary.
 AssertStoppedBeforeArming() {
   [ "${status}" -eq 1 ]
+  [ ! -e "${BATS_TMPDIR}/evidence/synthetic-run/watcher-ready" ]
   [ ! -e "${MOCK_DIR}/unexpected" ]
   [ "$(jq -sc 'map([.stage, .error])' "${BATS_TMPDIR}/evidence/synthetic-run/stage-errors.jsonl")" = "[[\"preflight\",\"${1:?}\"]]" ]
   if [[ "${2:-mocked}" == real ]]; then
@@ -416,19 +422,26 @@ AssertBridgePing() {
   [ "$(<"${MOCK_DIR}/clock")" = 'sleep 10 now=10' ]
   [ "$(head -n 1 "${MOCK_DIR}/calls")" = 'virtctl stop synthetic-vm -n synthetic-ns' ]
   [ "$(grep -c '^oc ' "${MOCK_DIR}/calls")" -eq 3 ]
-  # The extractor gets the run metadata; after the pause, the summary writer runs with the summary contract arguments.
+  # The extractor gets the run metadata within its 3600 s default bound; after the pause, the summary writer runs with the
+  # summary contract arguments within its 900 s bound.
   typeset -a summaryArgArr=(--out "${MOCK_DIR}/out" --stage-errors "${MOCK_DIR}/out/stage-errors.jsonl" --mode natural-rhov
     --vm synthetic-vm --namespace synthetic-ns --run-id synthetic-run --filename evidence-summary.json)
   [ "$(tail -n 3 "${MOCK_DIR}/calls")" = "$(printf '%s\n' "extract --metadata ${MOCK_DIR}/out/recovery-metadata.json" \
     'sleep 10' "python3 ${MOCK_DIR}/host/reliability.py write-summary ${summaryArgArr[*]}")" ]
+  typeset extractCall="--signal=TERM --kill-after=5 3600 ${MOCK_DIR}/host/extract--guest-os--crash-info.sh"
+  extractCall+=" --metadata ${MOCK_DIR}/out/recovery-metadata.json"
+  grep -qxF -- "${extractCall}" "${MOCK_DIR}/timeout-calls"
+  [ "$(grep -c -- '^--signal=TERM --kill-after=5 900 python3 ' "${MOCK_DIR}/timeout-calls")" -eq 1 ]
   [ ! -s "${MOCK_DIR}/out/stage-errors.jsonl" ]
   grep -q 'guest PVC synthetic-pvc Bound; starting the offline extraction$' "${MOCK_DIR}/out/watcher.log"
   grep -q 'waiting for recovery artifacts to stabilize\.\.\.$' "${MOCK_DIR}/out/watcher.log"
 }
 
-@test 'watcher recovery: a failed extractor skips the pause, still gets the evidence summary and the watcher exits 1' {
-  RunResponse 3 StopVMAndRecover
-  [ "${status}" -eq 1 ]
+# AssertRecoveryFailed STATUS MESSAGE: the watcher exited with STATUS 1 without the stabilization pause, ran the extractor and
+# then the summary writer once each, recorded MESSAGE as its only stage error (stage `recovery`) and still wrote the evidence
+# summary, which therefore cannot report success.
+AssertRecoveryFailed() {
+  [ "${1:?}" -eq 1 ]
   [ ! -e "${MOCK_DIR}/unexpected" ]
   [ "$(<"${MOCK_DIR}/result")" = 'status=1 end=0' ]
   [ ! -s "${MOCK_DIR}/clock" ]
@@ -436,10 +449,23 @@ AssertBridgePing() {
   [ "$(grep -c '^extract ' "${MOCK_DIR}/calls")" -eq 1 ]
   [ "$(grep -c '^python3 ' "${MOCK_DIR}/calls")" -eq 1 ]
   [ "$(tail -n 1 "${MOCK_DIR}/calls" | cut -d ' ' -f 1-3)" = "python3 ${MOCK_DIR}/host/reliability.py write-summary" ]
-  # Current behaviour, unchanged here: the extractor's own output in watcher.log explains the failure and the watcher adds no stage
-  # error of its own.
+  [ "$(jq -sc 'map([.stage, .error])' "${MOCK_DIR}/out/stage-errors.jsonl")" = \
+    "$(jq -nc --arg m "${2:?}" '[["recovery", $m]]')" ]
+}
+
+@test 'watcher recovery: a failed extractor skips the pause, records a recovery error and still gets the evidence summary' {
+  RunResponse 3 StopVMAndRecover
+  AssertRecoveryFailed "${status}" 'offline extraction failed with status 3 (124: BSOD_DET__TIMEOUT__RECOVERY expired)'
   grep -q '^mock extractor: exiting with status 3$' "${MOCK_DIR}/out/watcher.log"
-  [ ! -s "${MOCK_DIR}/out/stage-errors.jsonl" ]
+}
+
+@test 'watcher recovery: an extraction that outlasts BSOD_DET__TIMEOUT__RECOVERY is stopped and recorded as a failure' {
+  typeset -i started=SECONDS
+  recoveryTimeout=1 extractSleep=30 RunResponse 0 StopVMAndRecover
+  AssertRecoveryFailed "${status}" 'offline extraction failed with status 124 (124: BSOD_DET__TIMEOUT__RECOVERY expired)'
+  # Stopped at the 1 s bound (plus at most the 5 s kill grace), not after the extractor's 30 s.
+  [ "$((SECONDS - started))" -lt 15 ]
+  grep -qF -- "--signal=TERM --kill-after=5 1 ${MOCK_DIR}/host/extract--guest-os--crash-info.sh" "${MOCK_DIR}/timeout-calls"
 }
 
 @test 'watcher CLI: --help prints the usage, accepts --no-restart and leaves unrelated file.0x files alone' {
@@ -460,11 +486,14 @@ AssertBridgePing() {
   AssertNoMockCalls
 }
 
-@test 'watcher CLI: an unknown argument fails with status 1' {
-  RunCli bash "${appWatcher}" --no-such-option
-  [ "${status}" -eq 1 ]
-  grep -q '^bsod-watcher: ERROR: unknown argument: --no-such-option$' <<<"${output}"
-  AssertNoMockCalls
+@test 'watcher CLI: an unknown argument, including the removed --intentional, fails with status 1' {
+  typeset arg=''
+  for arg in --no-such-option --intentional; do
+    RunCli bash "${appWatcher}" "${arg}"
+    [ "${status}" -eq 1 ]
+    grep -qxF "bsod-watcher: ERROR: unknown argument: ${arg}" <<<"${output}"
+    AssertNoMockCalls
+  done
 }
 
 @test 'watcher startup: without bridge--host-guest.py next to it, the watcher stops with a clear error before preflight' {
@@ -488,6 +517,25 @@ AssertBridgePing() {
   [ "${status}" -eq 0 ]
   [ "$(grep -c '^usage: bsod-watcher\.sh ' <<<"${output}")" -eq 1 ]
   AssertNoMockCalls
+}
+
+@test 'watcher startup: a BSOD_DET__TIMEOUT__RECOVERY that is not a positive integer stops the watcher before preflight' {
+  typeset dir="${BATS_TMPDIR}/bad-recovery-timeout/src/scripts/host" value=''
+  MakeWatcherCopy "${dir}" bridge
+  for value in 0 abc 10m; do
+    echo "case: BSOD_DET__TIMEOUT__RECOVERY=${value}"
+    rm -rf "${MOCK_DIR}/calls" "${MOCK_DIR}/timeout-calls" "${MOCK_DIR}/unexpected"
+    unset "${!BSOD_DET__@}"
+    run env PATH="${MOCK_BIN}/arm:${MOCK_BIN}:${PATH}" TMPDIR="${BATS_TMPDIR}" BSOD_DET__TIMEOUT__ARMED=60 \
+      BSOD_DET__TIMEOUT__RECOVERY="${value}" bash "${dir}/bsod-watcher.sh" --ns synthetic-ns --vm synthetic-vm \
+      --out "${BATS_TMPDIR}/evidence"
+    printf '%s\n' "${output}"
+    [ "${status}" -eq 1 ]
+    grep -qxF 'bsod-watcher: ERROR: all timeout/count values must be positive integers' <<<"${output}"
+    # Refused while the settings are checked: no preflight, oc, virtctl, python3 or timeout(1) and no run directory.
+    AssertNoMockCalls
+    [ ! -e "${BATS_TMPDIR}/evidence" ]
+  done
 }
 
 @test 'watcher arming: the ping runs the sibling bridge--host-guest.py with BSOD_DET__NS, BSOD_DET__VM__NAME and BSOD_DET__POD__NAME' {

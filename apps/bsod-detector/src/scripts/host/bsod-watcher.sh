@@ -20,7 +20,7 @@ typeset -A cfgArr=(
     [metadata]=''                   # --metadata: metadata already written by preflight-rhov.sh (requires --run-id)
     [runId]=''                      # --run-id; generated when absent and preflight runs here
     [readyFile]=''                  # --ready-file: receives the run ID once armed
-    [summaryMode]='natural-rhov'    # --intentional selects intentional-rhov
+    [summaryMode]='natural-rhov'    # reliability.py write-summary mode of this passive watcher (fixed)
     [interval]=5                    # --interval: seconds between bridge pings and dump progress samples
     [miss]=2                        # --miss: missed pings before the crash decision
     [quiesceWait]=900               # --quiesce-wait: seconds to wait for crash dump writes to quiesce
@@ -39,12 +39,15 @@ typeset -A cfgArr=(
     [preflightTimeout]="${BSOD_DET__TIMEOUT__PREFLIGHT:-${BSOD_DET__PREFLIGHT__TIMEOUT:-300}}"  # (BSOD_DET__PREFLIGHT__TIMEOUT)
     [captureTimeout]="${BSOD_DET__TIMEOUT__CAPTURE:-${BSOD_DET__CAPTURE__TIMEOUT:-300}}"        # (BSOD_DET__CAPTURE__TIMEOUT)
     [memoryTimeout]="${BSOD_DET__TIMEOUT__MEMORY:-${BSOD_MEMORY_CAPTURE_TIMEOUT:-1800}}"        # (BSOD_MEMORY_CAPTURE_TIMEOUT)
+    [recoveryTimeout]="${BSOD_DET__TIMEOUT__RECOVERY:-3600}"                                    # offline extraction
     # Helper override (tests).
     [hostSignalsBin]="${BSOD_DET__HOST_SIGNALS__BIN:-${scriptDir}/collect-host-signals.sh}"
 )
 # Commands reach the guest only through bridge--host-guest.py next to this script (ValidateTools requires it); PrepareRun exports
 # its target.
 typeset bridgeScript="${scriptDir}/bridge--host-guest.py"
+# Seconds allowed for the evidence summary, which reads every artifact in full (the memory dump archive can be many GiB).
+typeset -ri evidenceCheckTimeout=900
 
 # Run state, set while the watcher runs.
 typeset -A metaArr=()               # Validated preflight metadata fields.
@@ -73,8 +76,9 @@ function RecordError () {
     Log "ERROR [${stage}]: $*"
 }
 function WriteSummary () {
-    RunTimed 60 python3 "${scriptDir}/reliability.py" write-summary --out "${outDir}" --stage-errors "${stageErrors}" \
-        --mode "${cfgArr[summaryMode]}" --vm "${cfgArr[vm]}" --namespace "${cfgArr[ns]}" --run-id "${runId}" --filename evidence-summary.json
+    RunTimed "${evidenceCheckTimeout}" python3 "${scriptDir}/reliability.py" write-summary --out "${outDir}" \
+        --stage-errors "${stageErrors}" --mode "${cfgArr[summaryMode]}" --vm "${cfgArr[vm]}" \
+        --namespace "${cfgArr[ns]}" --run-id "${runId}" --filename evidence-summary.json
 }
 function StopProgressMonitor () {
     [[ -n "${progressPid}" ]] || return 0
@@ -131,9 +135,8 @@ function ParseArgs () {
           (--recovery-image) cfgArr[recoveryImage]="${2:?}"; shift 2;;
           (--memory-dump-pvc) cfgArr[memoryPvc]="${2:?}"; shift 2;;
           (--disk-target) cfgArr[diskTarget]="${2:?}"; shift 2;;
-          (--intentional) cfgArr[summaryMode]='intentional-rhov'; shift;;
           (--no-restart)
-            # Deprecated: still accepted because external callers such as bsod-pipeline/bsod-runner.sh pass it. The VM is never restarted.
+            # Deprecated no-op, still accepted for older callers that pass it. The VM is never restarted.
             echo 'bsod-watcher: WARN: --no-restart is deprecated and has no effect; the watcher never restarts the VM' >&2
             shift;;
           (-h|--help)
@@ -160,7 +163,7 @@ function ValidateConfig () {
         Die 'BSOD_DET__TIMEOUT__ARMED (or legacy BSOD_DET__ARMED__TIMEOUT) must be set by the caller, e.g. bsod-runner.sh'
     # Counts and the budgets used in shell arithmetic must be plain positive integers; the preflight and capture budgets only
     # reach timeout(1), which also accepts suffixed durations.
-    for key in interval miss quiesceWait idleSamples armedTimeout memoryTimeout; do
+    for key in interval miss quiesceWait idleSamples armedTimeout memoryTimeout recoveryTimeout; do
         [[ "${cfgArr[${key}]}" =~ ^[1-9][0-9]*$ ]] || Die 'all timeout/count values must be positive integers'
     done
     if [[ -n "${cfgArr[metadata]}" ]]; then
@@ -568,7 +571,9 @@ function StopVMAndRecover () {
     ((SECONDS <= deadline)) || Fatal stop 'VM stop and recovery readiness confirmed only after the 120s deadline'
     Log "VM stopped, virt-launcher pod gone, guest PVC ${metaArr[guestPvc]} Bound; starting the offline extraction"
     [[ -x "${recoveryBin}" ]] || Fatal recovery "recovery script missing: ${recoveryBin}"
-    "${recoveryBin}" --metadata "${metadataFile}" >>"${pipelineLog}" 2>&1 || Fatal
+    # Bounded, so a hung extraction cannot hold the run.
+    RunTimed "${cfgArr[recoveryTimeout]}" "${recoveryBin}" --metadata "${metadataFile}" >>"${pipelineLog}" 2>&1 ||
+        Fatal recovery "offline extraction failed with status $? (124: BSOD_DET__TIMEOUT__RECOVERY expired)"
     Log 'waiting for recovery artifacts to stabilize...'
     sleep 10
     WriteSummary
