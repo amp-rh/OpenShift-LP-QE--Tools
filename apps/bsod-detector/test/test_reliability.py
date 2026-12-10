@@ -239,45 +239,6 @@ class ReliabilityTests(unittest.TestCase):
             self.assertNotEqual(wrong.returncode, 0)
 
 
-class GuestAgentExitTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        spec = importlib.util.spec_from_file_location("guest_agent", HOST / "guest-agent.py")
-        cls.module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.module)
-
-    def test_guest_nonzero_exit_is_propagated(self):
-        with mock.patch.object(self.module, "guest_exec", return_value={"exitcode": 7, "stdout": "out", "stderr": "err"}), \
-                mock.patch.object(sys, "argv", ["guest-agent.py", "exec", "fixture.exe"]), \
-                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            status = self.module.main()
-        self.assertEqual(status, 7)
-
-    def test_crash_command_immediate_exit_is_propagated(self):
-        launched = {"pid": 42}
-        exited = {"exited": True, "exitcode": 9, "err-data": base64.b64encode(b"failed").decode()}
-        with mock.patch.object(self.module, "agent", side_effect=[launched, exited]), \
-                mock.patch.object(sys, "argv", ["guest-agent.py", "exec-crash", "fixture.exe"]), \
-                mock.patch.dict(os.environ, {"BSOD_TRIGGER_CONFIRM_TIMEOUT": "2"}), \
-                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            status = self.module.main()
-        self.assertEqual(status, 9)
-
-    def test_crash_command_confirmed_launch_then_disconnect_succeeds(self):
-        with mock.patch.object(self.module, "agent", side_effect=[{"pid": 42}, RuntimeError("transport lost")]), \
-                mock.patch.object(sys, "argv", ["guest-agent.py", "exec-crash", "fixture.exe"]), \
-                mock.patch.dict(os.environ, {"BSOD_TRIGGER_CONFIRM_TIMEOUT": "2"}), \
-                contextlib.redirect_stdout(io.StringIO()) as stdout:
-            status = self.module.main()
-        self.assertEqual(status, 0)
-        self.assertTrue(json.loads(stdout.getvalue())["disconnected"])
-
-    def test_psfile_companion_contract(self):
-        companions, arguments = self.module._psfile_args(["--companion", "local.json", r"C:\Windows\Temp\local.json", "--", "-VerifyOnly"])
-        self.assertEqual(companions, [("local.json", r"C:\Windows\Temp\local.json")])
-        self.assertEqual(arguments, ["-VerifyOnly"])
-
-
 # bridge--host-guest.py (guest-agent.py is removed; its callers still name it): every test replaces `subprocess.run`
 #   with FakeOC and the module clock with FakeClock, so no process, cluster, guest or real sleep is reachable. The
 #   replies and targets below are inline, inert fixtures.
