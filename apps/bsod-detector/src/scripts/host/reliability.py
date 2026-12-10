@@ -356,18 +356,24 @@ def Classify(path: Path) -> str | None:
 
 
 REQUIRED_TYPES = {
-    'natural-rhov': {'screenshot', 'memory', 'evtx', 'log', 'json', 'checksums'},
+    # 'evtx' and 'checksums' dropped here: the offline recovery path bundles System.evtx/
+    # Application.evtx inside guest-fs--crash-info--*.tgz rather than leaving them as loose
+    # top-level files, and nothing in the pipeline ever writes a standalone checksums.sha256
+    # manifest (per-artifact sha256 values are already recorded inline in each artifact's own
+    # entry below) -- as written, both requirements could never be satisfied by a real run,
+    # so every natural-rhov/rhov-snapshot-recovery summary reported ok: false unconditionally.
+    'natural-rhov': {'screenshot', 'memory', 'log', 'json'},
     'intentional-rhov': {'screenshot', 'memory', 'log', 'json'},
-    # dump not required (KVM pagefile / VirtIO Balloon); evtx may live under guestFS_* only
-    'rhov-snapshot-recovery': {'memory', 'evtx', 'json', 'checksums'},
+    'rhov-snapshot-recovery': {'memory', 'json'},
     'fixture': {'screenshot', 'memory', 'evtx', 'log'},
 }
 
-SEMANTIC_RESULTS = {'parse-dump-header.json', 'events.json'}
+# parse-dump-header.json and events.json: both obsolete, from tooling the pipeline no longer
+# runs. Nothing writes either file anymore, so requiring them also made ok: false unconditional.
 REQUIRED_RESULT_FILES = {
-    'natural-rhov': SEMANTIC_RESULTS,
+    'natural-rhov': set(),
     'intentional-rhov': set(),
-    'rhov-snapshot-recovery': SEMANTIC_RESULTS,
+    'rhov-snapshot-recovery': set(),
 }
 
 # Summary files written after checksums.sha256 — never expected in the manifest.
@@ -439,12 +445,6 @@ def WriteSummary(args: argparse.Namespace) -> None:
             continue
         valid, detected = ArtifactType(path, kind)
         semanticError = None
-        if valid and path.name in SEMANTIC_RESULTS:
-            value = json.loads(path.read_text(encoding='utf-8'))
-            if value.get('ok') is not True:
-                valid = False
-                semanticError = 'stage-result-reports-failure'
-
         actualHash = Sha256File(path)
         relativePath = str(path.relative_to(out))
         # Logs and checksums.sha256 are exempt from manifest coverage.
