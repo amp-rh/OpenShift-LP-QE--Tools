@@ -2,10 +2,10 @@
 
 `fxtBSODdet` lets a pytest test run one passive watch of the BSOD detector pipeline against one explicitly named,
 dedicated test VM that the operator has authorized. It runs the existing entry point
-[`bsod-runner.sh`](../../src/scripts/bsod-pipeline/bsod-runner.sh) with `--mode watch` and returns where the run's
+[`bsod-runner.sh`](../../../src/scripts/bsod-pipeline/bsod-runner.sh) with `--mode watch` and returns where the run's
 evidence is and what its summary says. It watches only: it injects nothing, sends no guest command of its own, and
 adds no VM lifecycle action. The runner, preflight and watcher keep their documented behaviour (see
-[the runner README](../../src/scripts/bsod-pipeline/README.md)).
+[the runner README](../../../src/scripts/bsod-pipeline/README.md)).
 
 The fixture is opt-in twice: the operator names the one authorized target in an environment variable, and the test
 names the same target in its configuration. Nothing runs when the module is imported, when tests are collected, or when
@@ -13,11 +13,15 @@ the fixture is set up or torn down; the runner starts only when the test calls `
 
 ## Layout
 
+Paths are relative to the offline suite directory, `apps/bsod-detector/test/Pytest/`.
+
 | Path | Content |
 |---|---|
-| [`libs/bsoddet.py`](libs/bsoddet.py) | `fxtBSODdet`, the `BSODdet` runner wrapper, its configuration and result types |
-| [`libs/__init__.py`](libs/__init__.py) | `FIXTURE_MODULES`, the modules whose `fxt*` fixtures [`../pytest/conftest.py`](../pytest/conftest.py) registers |
-| `libs/isolation.py`, `libs/artifacts.py`, `libs/components.py` | The offline suite's fixtures (see [`../pytest/README.md`](../pytest/README.md)) |
+| [`fixtures/BSODdet.py`](../fixtures/BSODdet.py) | `fxtBSODdet`, the `BSODdet` runner wrapper, its configuration and result types |
+| [`test--unit/fixtures/test_BSODdet.py`](../test--unit/fixtures/test_BSODdet.py) | Its offline unit tests, with an inert process stand-in |
+| `docs/guide--BSODdet.md` | This guide |
+| [`conftest.py`](../conftest.py) | Registers every `fxt*` fixture of `FIXTURE_MODULES`, listed in [`../bsod_fixture/libs/__init__.py`](../../bsod_fixture/libs/__init__.py) |
+| `../bsod_fixture/libs/isolation.py`, `artifacts.py`, `components.py` | The offline suite's other fixtures (see the suite [README](../README.md)) |
 
 ## Sequence
 
@@ -25,19 +29,19 @@ This is the canonical sequence of a watch run started by `fxtBSODdet`; the other
 
 | Participant | File |
 |---|---|
-| Opt-in test, `fxtBSODdet` | a consuming pytest test and [`libs/bsoddet.py`](libs/bsoddet.py) |
-| `bsod-runner.sh` | [`../../src/scripts/bsod-pipeline/bsod-runner.sh`](../../src/scripts/bsod-pipeline/bsod-runner.sh) |
-| `preflight-rhov.sh` | [`../../src/scripts/host/preflight-rhov.sh`](../../src/scripts/host/preflight-rhov.sh) |
-| `bridge--host-guest.py` | [`../../src/scripts/host/bridge--host-guest.py`](../../src/scripts/host/bridge--host-guest.py) |
-| Guest validator | [`../../src/scripts/guest/validate-crash-settings.ps1`](../../src/scripts/guest/validate-crash-settings.ps1) with [`../../src/data/crash-control.json`](../../src/data/crash-control.json); see the [guest README](../../src/scripts/guest/README.md#guest-agent-communication) |
-| `bsod-watcher.sh` | [`../../src/scripts/host/bsod-watcher.sh`](../../src/scripts/host/bsod-watcher.sh) |
-| `extract--guest-os--crash-info.sh` | [`../../src/scripts/host/extract--guest-os--crash-info.sh`](../../src/scripts/host/extract--guest-os--crash-info.sh) |
+| Opt-in test, `fxtBSODdet` | a consuming pytest test and [`fixtures/BSODdet.py`](../fixtures/BSODdet.py) |
+| `bsod-runner.sh` | [`../../src/scripts/bsod-pipeline/bsod-runner.sh`](../../../src/scripts/bsod-pipeline/bsod-runner.sh) |
+| `preflight-rhov.sh` | [`../../src/scripts/host/preflight-rhov.sh`](../../../src/scripts/host/preflight-rhov.sh) |
+| `bridge--host-guest.py` | [`../../src/scripts/host/bridge--host-guest.py`](../../../src/scripts/host/bridge--host-guest.py) |
+| Guest validator | [`../../src/scripts/guest/validate-crash-settings.ps1`](../../../src/scripts/guest/validate-crash-settings.ps1) with [`../../src/data/crash-control.json`](../../../src/data/crash-control.json); see the [guest README](../../../src/scripts/guest/README.md#guest-agent-communication) |
+| `bsod-watcher.sh` | [`../../src/scripts/host/bsod-watcher.sh`](../../../src/scripts/host/bsod-watcher.sh) |
+| `extract--guest-os--crash-info.sh` | [`../../src/scripts/host/extract--guest-os--crash-info.sh`](../../../src/scripts/host/extract--guest-os--crash-info.sh) |
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant T as Opt-in test
-    participant F as fxtBSODdet
+    participant F as fxtBSODdet (fixtures/BSODdet.py)
     participant R as bsod-runner.sh
     participant P as preflight-rhov.sh
     participant B as bridge--host-guest.py
@@ -98,15 +102,15 @@ sequenceDiagram
 The diagram shows the passive path only. If detection is ambiguous or a capture step fails, the watcher exits without
 stopping the VM. When preflight fails, the run directory exists but holds no evidence summary, so `summary` is `None`.
 Preflight's and the runner's other effects (PVCs, a probe Pod, a best-effort domain patch and pre-crash copies) are
-listed under the runner README's [Effects](../../src/scripts/bsod-pipeline/README.md#effects); the host README's
-[Execution Flow](../../src/scripts/host/README.md#execution-flow-passive-watch) lists each helper's steps.
+listed under the runner README's [Effects](../../../src/scripts/bsod-pipeline/README.md#effects); the host README's
+[Execution Flow](../../../src/scripts/host/README.md#execution-flow-passive-watch) lists each helper's steps.
 
 ## Prerequisites
 
 - A dedicated, disposable Windows test VM that the operator has authorized for this run, prepared as the runner README
-  [Prerequisites](../../src/scripts/bsod-pipeline/README.md#prerequisites) describe, and the host tools the runner and
-  its helpers need (`oc`, `virtctl`, `jq`, `skopeo` unless a pinned recovery image is given, and others listed there).
-  The fixture checks none of them and installs nothing.
+  [Prerequisites](../../../src/scripts/bsod-pipeline/README.md#prerequisites) describe, and the host tools the runner
+  and its helpers need (`oc`, `virtctl`, `jq`, `skopeo` unless a pinned recovery image is given, and others listed
+  there). The fixture checks none of them and installs nothing.
 - An existing evidence directory (absolute path, not a symlink) on the validated evidence storage.
 - Cluster access as the runner expects it: the fixture passes the inherited environment through unchanged apart from
   the `BSOD_*` settings described below, and never reads, sets or logs credentials.
@@ -130,9 +134,11 @@ def test_WatchAuthorizedVm(fxtBSODdet):
 ```
 
 The names above are examples. Register the fixture in the consuming suite's top-level `conftest.py` with
-`pytest_plugins = ('bsod_fixture.libs.bsoddet',)` and `apps/bsod-detector/test` on its `pythonpath`; importing the
-package sets `sys.dont_write_bytecode` for that pytest process. The offline suite in [`../pytest/`](../pytest/README.md)
-never runs the runner: its isolation refuses every process, and its tests use an inert stand-in.
+`pytest_plugins = ('fixtures.BSODdet',)` and both `apps/bsod-detector/test/Pytest` and `apps/bsod-detector/test` on
+its `pythonpath`; a suite with a `fixtures` package of its own must avoid that name clash. Importing the fixture also
+imports `bsod_fixture.libs`, which sets `sys.dont_write_bytecode` for that pytest process. The offline suite in
+[`Pytest/`](../README.md) never runs the runner: its isolation refuses every process, and its tests use an inert
+stand-in.
 
 | Key | Required | Meaning |
 |---|---|---|
@@ -170,7 +176,7 @@ set. Every other runner setting keeps its documented default and cannot be chang
 
 | Field | Meaning |
 |---|---|
-| `exitCode` | The runner's exit status (negative: ended by that signal); see the runner README [Troubleshooting](../../src/scripts/bsod-pipeline/README.md#troubleshooting) |
+| `exitCode` | The runner's exit status (negative: ended by that signal); see the runner README [Troubleshooting](../../../src/scripts/bsod-pipeline/README.md#troubleshooting) |
 | `isTimedOut` | The fixture's bound expired and it signalled the runner |
 | `isKilled` | The runner was still running after TERM and the grace period, and was killed |
 | `runId`, `outDir` | This run's ID and `<evidenceDir>/<runId>`, found by the runner's process ID; `None` when the runner created none, or when more than one matches (for example on evidence storage shared with another host's runner of the same process ID) |
@@ -180,12 +186,13 @@ set. Every other runner setting keeps its documented default and cannot be chang
 
 ## Tests
 
-[`../pytest/test--bsoddet.py`](../pytest/test--bsoddet.py), in the offline suite, covers registration, setup without
-any start and the absence of a teardown, the opt-in for exactly the configured target, target and setting bounds, the
-exact runner path, arguments and environment (inherited `BSOD_*` and bash startup settings removed), a non-executable
-runner and a failed start, result handling (this run's directory only, passing, failing and unproven runs, symlinked
-summaries), the timeout, kill and interruption paths, and one output file per call. Every process start goes to an
-inert stand-in (without one, the suite's guard refuses it), and bsod-runner.sh is only read as text.
+[`test--unit/fixtures/test_BSODdet.py`](../test--unit/fixtures/test_BSODdet.py), in the offline suite, covers
+registration, setup without any start and the absence of a teardown, the opt-in for exactly the configured target,
+target and setting bounds, the exact runner path, arguments and environment (inherited `BSOD_*` and bash startup
+settings removed), a non-executable runner and a failed start, result handling (this run's directory only, passing,
+failing and unproven runs, symlinked summaries), the timeout, kill and interruption paths, and one output file per call.
+Every process start goes to an inert stand-in (without one, the suite's guard refuses it), and bsod-runner.sh is only
+read as text.
 
 ## Limitations
 

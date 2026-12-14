@@ -7,7 +7,8 @@ inert process stand-in. No cluster, VM, guest, network, credential, real crash d
 nothing is crashed or changed outside a temporary directory.
 
 This suite is separate from [`../run-tests.sh`](../run-tests.sh), which runs the unittest and Bats suites and does not
-run this one. This suite collects only the `test--*.py` files in this directory, never the `test_*.py` unittest modules.
+run this one. This suite collects the `test--*.py` files in this directory and the fixture unit tests
+`test--unit/fixtures/test_<Fixture>.py`, never the lower-case `test_*.py` unittest modules next to this directory.
 
 ## Setup
 
@@ -15,7 +16,7 @@ run this one. This suite collects only the `test--*.py` files in this directory,
   ```bash
   python3 -m venv /tmp/bsod-detector-pytest
   . /tmp/bsod-detector-pytest/bin/activate
-  pip install -r apps/bsod-detector/test/pytest/requirements--pytest.txt
+  pip install -r apps/bsod-detector/test/Pytest/requirements--pytest.txt
   ```
 
 ## Run
@@ -23,18 +24,19 @@ run this one. This suite collects only the `test--*.py` files in this directory,
 From the repository root (the script changes into this directory and sets `PYTHONDONTWRITEBYTECODE=1`):
 
 ```bash
-bash apps/bsod-detector/test/pytest/run-tests--pytest.sh
+bash apps/bsod-detector/test/Pytest/run-tests--pytest.sh
 ```
 
 Equivalent without the script:
 
 ```bash
-cd apps/bsod-detector/test/pytest && PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -c pytest--offline.ini
+cd apps/bsod-detector/test/Pytest && PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -c pytest--offline.ini
 ```
 
 Run this way, the suite writes no pytest cache and no bytecode into the repository. Temporary directories are kept only
 for failed tests (`tmp_path_retention_policy = failed`). A run without `PYTHONDONTWRITEBYTECODE=1` can leave
-`__pycache__/` directories here and under `../bsod_fixture/`; they are ignored by git and safe to delete.
+`__pycache__/` directories in this directory tree and under `../bsod_fixture/`; they are ignored by git and safe to
+delete.
 
 ## Selection
 
@@ -53,7 +55,7 @@ Arguments after the script name go to pytest:
 | `test--evidence-summary.py` | `write-summary`: required kinds per mode (natural and snapshot recovery; unknown modes are refused), obsolete stage results neither required nor interpreted, checksum manifest (hashes, coverage, malformed, empty and duplicate lines), stage errors, skipped symlinks |
 | `test--decisions.py` | `decision` outcomes and precedence, `AdvanceProgress`, the `progress-step` state file, `ParseDomstats`, and `map-disk` on the shared samples in [`../fixtures/`](../fixtures/) |
 | `test--isolation.py` | The isolation rules below (inert self-tests), and that every fixture is registered |
-| `test--bsoddet.py` | The opt-in `fxtBSODdet` fixture with an inert process stand-in: registration, no start at setup and no teardown, the opt-in for exactly the configured target, target and setting bounds, the exact `bsod-runner.sh` path, arguments and environment (inherited `BSOD_*` and bash startup settings removed), a non-executable runner and a failed start, result, timeout, kill and interruption handling |
+| `test--unit/fixtures/test_BSODdet.py` | The opt-in `fxtBSODdet` fixture with an inert process stand-in: registration, no start at setup and no teardown, the opt-in for exactly the configured target, target and setting bounds, the exact `bsod-runner.sh` path, arguments and environment (inherited `BSOD_*` and bash startup settings removed), a non-executable runner and a failed start, result, timeout, kill and interruption handling |
 | `test--guest-configuration.py` | `configure--OS.ps1`, read as text only: its CrashControl values and types, registry keys, page-file rule and removed values agree with `crash-control.json` and the validator's rules; its documented task bits and JSON result; it never restarts Windows |
 | `test--extraction.py` | `extract--guest-os--crash-info.sh`, read as text only: the Stopped check comes before the `virtctl guestfs` helper, and every guestfish call opens the disk read-only with an allow-listed command set |
 | `test--removed-paths.py` | Paths removed by merged base pull requests stay removed, and no current code, test or data file refers to them |
@@ -67,8 +69,36 @@ them. Nothing from them is re-imported: removed files stay removed, and only cur
 |---|---|---|
 | #60, merged into #10's branch, and #10: `configure--OS.ps1` replaces `golden-image-pre-reboot.ps1` and `golden-image-post-reboot.ps1`; guest README | `src/scripts/guest/configure--OS.ps1`, byte-identical to both pull requests' version; the two old scripts are absent | `test--guest-configuration.py` and `test--removed-paths.py`. Not covered: running the script (PowerShell configuration, downloads, driver and agent installation) |
 | #19: removes `apps/bsod-detector/archieve/` and `image/container/bsod-detector/` (58 files) | All 58 files are absent | `test--removed-paths.py` (both directories absent, no reference from code, tests or data) |
-| #2: adds `extract--guest-os--crash-info.sh` and the recovery and mapping unittests, removes `extract-crash-info.sh` | The extractor (since changed by #3 and later pull requests), `test_recovery.py`, `test_recursive_mapping.py`; `extract-crash-info.sh` is absent. Its fixtures, container files, `test_container_contract.py` and `watch-crash.sh` were removed later | `test_recursive_mapping.py` (mapping, read-only copies, existing outputs), `test--artifacts.py` (file map, archive layout), `test--extraction.py` and `test--removed-paths.py`. `test_recovery.py` stays as it is, with its pre-existing failures from extractor changes; its superseded expectations (for example JSON stubs and checksum manifests) are not added again |
+| #2: adds `extract--guest-os--crash-info.sh` and the recovery and mapping unittests, removes `extract-crash-info.sh` | The extractor (since changed by #3 and later pull requests), `test_recovery.py`, `test_recursive_mapping.py`; `extract-crash-info.sh` is absent. Its fixtures, container files, `test_container_contract.py` and the earlier standalone watcher were removed later | `test_recursive_mapping.py` (mapping, read-only copies, existing outputs), `test--artifacts.py` (file map, archive layout), `test--extraction.py` and `test--removed-paths.py`. `test_recovery.py` stays as it is, with its pre-existing failures from extractor changes; its superseded expectations (for example JSON stubs and checksum manifests) are not added again |
 | #3: the extractor manages its helper with `virtctl guestfs` and drops the guestfs Pod fixtures | Helper lifecycle in the extractor; the fixtures are absent | `test_guestfs_lifecycle.py` and `test_recursive_mapping.py` (lifecycle, no adoption of a foreign Pod, cleanup, with mocks; not duplicated here) and `test--removed-paths.py` |
+
+### Parity with the lp-chaos BSODdet unit cases
+
+`fxtBSODdet` follows the BSODdet fixture of public redhat-chaos/lp-chaos pull request #16 (commit `5631973`), adapted
+to a watch-only adapter of `bsod-runner.sh`. Each case of its `src/PyTest/test--unit/fixtures/test_BSODdet.py` maps
+to `test--unit/fixtures/test_BSODdet.py` as follows; the cases named *adapted* test the same intent against this
+fixture's contract.
+
+| Upstream case (parameters) | Here |
+|---|---|
+| `test__DEF__FXT_CFG_DefaultsToNoExtraWatcherOptionsOrEnvironment` | Adapted: `test_CfgBSODdet_DefaultsCarryNoOptionEnvironmentOrKubeconfigSetting` (exact fields and defaults) |
+| `test__DEF__FXT_CFG_ResolvesArtRootAtImport` (default, environment) | Adapted: `test_FxtBSODdet_TakesNothingFromTheEnvironment` (four variables, at setup and at import); a relative or empty evidence directory is refused, not resolved (`test_Watch_RefusesAnUnboundedOrInvalidSettingBeforeAnyStart`, `evidence-relative`, `evidence-empty`) |
+| `test__BD__VALID__WATCH_OPTS_ListsManagedAndIntentionalOptions` | Excluded: there is no watcher-option list; the runner always gets the fixed `--mode watch` (`test_RunnerContract_TheFixedEntryPointTakesTheFixtureArgumentsAndSettings`) |
+| `test_Init_StoresRequestAndInstanceParameters` | Adapted: `test_BSODdet_StoresItsSettingsAndKeepsConfigurationAndResultsFrozen` |
+| `test_Watch_RunsWatcherThenReturnsRunSummary` | Existing: `test_Watch_StartsOnlyTheFixedRunnerWithExactlyTheTargetSettings`, `test_Watch_ReturnsThisRunsDirectoryAndPassingSummary`; adapted: `test_Watch_ReadsTheSummaryOnlyAfterTheRunnerEndsAndLogsTheOutcome` |
+| `test_Watch_AppendsWatchOptsAndKeepsFixtureKubeconfigLast` | Adapted: `test_Watch_AppliesOverridesToOneCallAndLeavesTheEnvironmentUnchanged`. Excluded: appended watcher options, caller environment overrides and kubeconfig handling, which the fixture refuses (`test_FxtBSODdet_RefusesSettingsItDoesNotSupportBeforeAnyStart`) or never sets (exact environment in the existing runner test) |
+| `test_Watch_ResolvesOverriddenArtRootForWatcherAndOutDir` | Existing: every `Watch` test passes the evidence directory for that call, which sets `BSOD_DET__EVIDENCE__DIR` and the run-directory lookup; relative paths are refused instead of resolved |
+| `test_Watch_ReturnsNoSummaryWhenWatcherWroteNone` | Existing: `test_Watch_ReportsAFailedOrUnprovenRunAsNotPassed` (`no-summary`, `no-run-directory`) |
+| `test_Watch_PropagatesOtherSummaryErrors` (read error, parse error) | Adapted to this fixture's contract, which returns `summary=None` with the exit status instead of raising after a long run: `test_Watch_ReturnsNoSummaryWhenTheSummaryCannotBeRead`, and the existing `summary-not-json`, `summary-not-an-object` and symlinked-summary cases |
+| `test_Watch_RejectsFixtureManagedOrIntentionalOptions` (8 option sets) | Adapted with inert values: `test_FxtBSODdet_RefusesSettingsItDoesNotSupportBeforeAnyStart` (eight settings refused at setup and per call, nothing started) and the existing `test_FxtBSODdet_RefusesUnknownSettingsBeforeAnyStart`. No option reaches the runner, so the target and run ID cannot be overridden |
+| `test_FxtBSODdet_YieldsFrozenObjectThenLogsTeardown` (four fields) | Adapted: `test_FxtBSODdet_GivesAFrozenObjectWhoseRunnerUsesItsConfiguration` (`cfg`, `bsodDet`); existing `test_FxtBSODdet_HasNoTeardown`: there is no teardown, so no teardown log |
+| `test_FxtBSODdet_UsesDefaultsWithoutParametrization` | Existing: `test_FxtBSODdet_IsRegisteredAndItsSetupStartsNothing` |
+
+Of that pull request's other files, the fixture and its guide correspond to `fixtures/BSODdet.py` and
+`docs/guide--BSODdet.md` (the same relative names), and its `conftest.py` registration to `FIXTURE_MODULES`. Not carried
+over: the setup script that downloads and installs the detector (this fixture uses the scripts of this checkout), and
+its CLI, VM, Krkn and ODF fixture, Krkn setup, roadmap and repository documentation changes, which are unrelated to this
+tool.
 
 ## Isolation
 
@@ -96,7 +126,7 @@ local code.
   Kubernetes service, proxy or SSH agent variables.
 - The suite starts no process. The guard has no exemption for any command, argv or path. The only fixture that can
   start one, `fxtBSODdet`, starts `bsod-runner.sh` only when an opt-in test calls `Watch()`; here every such start
-  goes to an inert stand-in (`test--bsoddet.py`), and a real one would be refused.
+  goes to an inert stand-in (`test--unit/fixtures/test_BSODdet.py`), and a real one would be refused.
 - `reliability.py` is imported from its file by
   [`../bsod_fixture/libs/components.py`](../bsod_fixture/libs/components.py) and its commands run in-process;
   importing it runs nothing.
@@ -107,12 +137,14 @@ local code.
 - All inputs are built by [`../bsod_fixture/libs/artifacts.py`](../bsod_fixture/libs/artifacts.py) (headers, chunk
   CRCs and ELF program headers only) or read from the shared samples in `../fixtures/`. The exceptions are scripts
   read as text only (never run) to check contracts: the extractor's file map and the producers' run-directory paths
-  (`test--artifacts.py`), and the runner's interface (`test--bsoddet.py`).
+  (`test--artifacts.py`), and the runner's interface (`test--unit/fixtures/test_BSODdet.py`).
 
 ## Fixtures
 
-The reusable fixtures and their helpers have one source, the `bsod_fixture.libs` package in
-[`../bsod_fixture/libs/`](../bsod_fixture/libs/) (`isolation.py`, `artifacts.py`, `components.py`, `bsoddet.py`).
+The reusable fixtures and their helpers have one source each: the `bsod_fixture.libs` package in
+[`../bsod_fixture/libs/`](../bsod_fixture/libs/) (`isolation.py`, `artifacts.py`, `components.py`) and
+`fixtures.BSODdet` in [`fixtures/BSODdet.py`](fixtures/BSODdet.py), documented in
+[`docs/guide--BSODdet.md`](docs/guide--BSODdet.md).
 
 | Fixture | Scope | Gives |
 |---|---|---|
@@ -123,7 +155,7 @@ The reusable fixtures and their helpers have one source, the `bsod_fixture.libs`
 | `fxtReliability` | module | `reliability.py` as a module |
 | `fxtRunReliability` | function | `(argList) -> (exit status, JSON output)` for one `reliability.py` command |
 | `fxtSampleFile` | function | `(name) -> path` of a read-only sample in `../fixtures/` |
-| `fxtBSODdet` | function | `FxtObjBSODdet` whose `bsodDet.Watch()` runs `bsod-runner.sh --mode watch` for an opted-in target only; setup starts nothing (see [`../bsod_fixture/README.md`](../bsod_fixture/README.md)) |
+| `fxtBSODdet` | function | `FxtObjBSODdet` whose `bsodDet.Watch()` runs `bsod-runner.sh --mode watch` for an opted-in target only; setup starts nothing (see [`docs/guide--BSODdet.md`](docs/guide--BSODdet.md)) |
 
 `RepresentativeRun()` writes a fixture contract for one passive run directory (named after its run ID): the
 12 files the runner, preflight, watcher and extractor write before the summary, which `write-summary` adds as the
@@ -137,15 +169,17 @@ optional artifact.
 
 ## Conventions
 
-- Configuration: [`pytest--offline.ini`](pytest--offline.ini) (`testpaths` this directory, `pythonpath` its parent so
-  `bsod_fixture.libs` imports, `python_files = test--*.py`, `--import-mode=importlib`, no cache provider, strict
-  markers and configuration, warnings are errors). Register any new marker there.
+- Configuration: [`pytest--offline.ini`](pytest--offline.ini) (`testpaths` this directory, `pythonpath` this
+  directory and its parent so `fixtures` and `bsod_fixture.libs` import, `python_files = test--*.py test_[A-Z]*.py`,
+  `--import-mode=importlib`, no cache provider, strict markers and configuration, warnings are errors). Register any
+  new marker there.
 - [`conftest.py`](conftest.py) registers every `fxt*` fixture of the modules listed in
-  `bsod_fixture.libs.FIXTURE_MODULES`, for this directory only; add a new fixture module to `../bsod_fixture/libs/`
-  and to that list. When pytest is pointed at a parent directory (which does not read `pytest--offline.ini`),
-  `conftest.py` adds the same `..` directory to the import path itself, so such a run of the unittest modules is
-  unchanged.
-- Naming follows the team Best Practices: test files `test--<area>.py`, tests `test_<Subject>_<ExpectedBehavior>`,
+  `bsod_fixture.libs.FIXTURE_MODULES`, for this directory only; add a new fixture module to `fixtures/` or
+  `../bsod_fixture/libs/` and to that list. When pytest is pointed at a parent directory (which does not read
+  `pytest--offline.ini`), `conftest.py` adds the same `.` and `..` directories to the import path itself and leaves
+  `test--unit/` out, so such a run still collects only the unittest modules.
+- Naming follows the team Best Practices: test files `test--<area>.py` (fixture unit tests
+  `test--unit/fixtures/test_<Fixture>.py`, as in lp-chaos), tests `test_<Subject>_<ExpectedBehavior>`,
   fixtures `fxt<Name>`, helper functions in PascalCase, variables in camelCase, single-quoted strings.
 - New tests use synthetic inputs and the fixtures above. Do not add tests that need a cluster, VM, guest, network,
   credentials or a real dump, or that start any process.

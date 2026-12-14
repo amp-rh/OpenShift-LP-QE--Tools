@@ -190,7 +190,7 @@ staging, registry-write or reboot code) and runs preflight against stubbed valid
 ## Guest-agent communication
 
 How `preflight-rhov.sh` runs `validate-crash-settings.ps1` (every preflight guest call goes through the bridge; the
-[watch-fixture sequence](../../../test/bsod_fixture/README.md#sequence) shows this step within a whole run):
+[watch-fixture sequence](../../../test/Pytest/docs/guide--BSODdet.md#sequence) shows this step within a whole run):
 
 ```
 host: bridge--host-guest.py psfile validate-crash-settings.ps1 --companion crash-control.json C:\Windows\Temp\crash-control.json -- -dataFile C:\Windows\Temp\crash-control.json

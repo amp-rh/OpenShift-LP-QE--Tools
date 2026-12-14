@@ -1,18 +1,22 @@
 '''
-The opt-in fxtBSODdet fixture (../bsod_fixture/libs/bsoddet.py), offline: every process start goes to FakeRunner, an
+The opt-in fxtBSODdet fixture (../../fixtures/BSODdet.py), offline: every process start goes to FakeRunner, an
 inert stand-in that records its arguments and plays a scripted outcome; nothing is started, and the suite's guard
 refuses a real start. bsod-runner.sh is only read as text.
 '''
+import collections.abc
+import dataclasses
 import inspect
 import json
+import logging
 import os
 import subprocess
 
 import pytest
 
-from bsod_fixture.libs import FIXTURE_MODULES, GUARD_FIXTURES, bsoddet
-from bsod_fixture.libs.components import APP_DIR
+from bsod_fixture.libs import FIXTURE_MODULES, GUARD_FIXTURES
+from bsod_fixture.libs.components import APP_DIR, LoadModule
 from bsod_fixture.libs.isolation import ExternalAccessBlocked
+from fixtures import BSODdet
 
 pytestmark = pytest.mark.usefixtures(*GUARD_FIXTURES)
 
@@ -96,7 +100,7 @@ def fxtEvidenceRoot(tmp_path):
 @pytest.fixture
 def fxtOptedIn(monkeypatch, fxtEvidenceRoot):
     '''The operator's opt-in for TARGET, plus ambient BSOD_* settings that must not reach the runner.'''
-    monkeypatch.setenv(bsoddet.WATCH_TARGET_ENV, TARGET_NAME)
+    monkeypatch.setenv(BSODdet.WATCH_TARGET_ENV, TARGET_NAME)
     for (name, value) in {**AMBIENT_BSOD_ENV, **AMBIENT_SHELL_ENV}.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv('SYNTHETIC_PASSTHROUGH', 'kept')
@@ -110,12 +114,12 @@ def StartWatch(fxtBSODdet, fake, evidenceRoot, **overrides):
 
 
 def test_FxtBSODdet_IsRegisteredAndItsSetupStartsNothing(request, tmp_path):
-    assert 'bsod_fixture.libs.bsoddet' in FIXTURE_MODULES
+    assert 'fixtures.BSODdet' in FIXTURE_MODULES
     before = (Snapshot(tmp_path), dict(os.environ))
     # Without a stand-in any process start would reach the guard and fail; setup must not start one.
     fixtureObject = request.getfixturevalue('fxtBSODdet')
-    assert isinstance(fixtureObject, bsoddet.FxtObjBSODdet)
-    assert fixtureObject.cfg == bsoddet.CfgBSODdet()
+    assert isinstance(fixtureObject, BSODdet.FxtObjBSODdet)
+    assert fixtureObject.cfg == BSODdet.CfgBSODdet()
     assert (fixtureObject.bsodDet.popen, fixtureObject.bsodDet.watchCount) == (None, 0)
     assert (Snapshot(tmp_path), dict(os.environ)) == before
 
@@ -123,19 +127,19 @@ def test_FxtBSODdet_IsRegisteredAndItsSetupStartsNothing(request, tmp_path):
 def test_FxtBSODdet_HasNoTeardown():
     # A plain function fixture that registers no finalizer has no teardown phase: nothing is stopped, restored or
     #   deleted afterwards.
-    fixtureFunction = bsoddet.fxtBSODdet.__wrapped__
+    fixtureFunction = BSODdet.fxtBSODdet.__wrapped__
     assert not inspect.isgeneratorfunction(fixtureFunction)
     assert 'addfinalizer' not in inspect.getsource(fixtureFunction)
 
 
 @pytest.mark.parametrize('fxtBSODdet', [{**TARGET, 'armedTimeoutSec': 900}], indirect=True)
 def test_FxtBSODdet_TakesItsConfigurationFromIndirectParametrization(fxtBSODdet):
-    assert fxtBSODdet.cfg == bsoddet.CfgBSODdet(ns='bsod-test', vmName='win-test-vm', armedTimeoutSec=900)
+    assert fxtBSODdet.cfg == BSODdet.CfgBSODdet(ns='bsod-test', vmName='win-test-vm', armedTimeoutSec=900)
 
 
 def test_FxtBSODdet_RefusesUnknownSettingsBeforeAnyStart(fxtBSODdet, fxtOptedIn):
     with pytest.raises(TypeError):
-        bsoddet.CfgBSODdet(command='/bin/true')
+        BSODdet.CfgBSODdet(command='/bin/true')
     fake = FakeRunner()
     with pytest.raises(TypeError):
         StartWatch(fxtBSODdet, fake, fxtOptedIn, extraArgs=['--interval', '1'])
@@ -145,15 +149,15 @@ def test_FxtBSODdet_RefusesUnknownSettingsBeforeAnyStart(fxtBSODdet, fxtOptedIn)
 def test_RunnerContract_TheFixedEntryPointTakesTheFixtureArgumentsAndSettings():
     # Read as text only: the runner is the existing pipeline entry point, and every setting the fixture passes is one
     #   it documents and reads.
-    assert bsoddet.RUNNER_SCRIPT == APP_DIR / 'src' / 'scripts' / 'bsod-pipeline' / 'bsod-runner.sh'
-    runner = bsoddet.RUNNER_SCRIPT.read_text(encoding='utf-8')
-    assert bsoddet.RUNNER_ARGS == ('--mode', 'watch')
+    assert BSODdet.RUNNER_SCRIPT == APP_DIR / 'src' / 'scripts' / 'bsod-pipeline' / 'bsod-runner.sh'
+    runner = BSODdet.RUNNER_SCRIPT.read_text(encoding='utf-8')
+    assert BSODdet.RUNNER_ARGS == ('--mode', 'watch')
     assert '    bsod-runner.sh [--mode watch]\n' in runner
     for name in ('BSOD_DET__NAMESPACE', 'BSOD_DET__VM__NAME', 'BSOD_DET__ARMED__TIMEOUT', 'BSOD_DET__EVIDENCE__DIR',
                  'BSOD_DET__RECOVERY__IMAGE'):
         assert f'    {name}' in runner or f', {name}' in runner, name
         assert f'"${{{name}:-' in runner, name
-    assert bsoddet.WATCH_TARGET_ENV not in runner
+    assert BSODdet.WATCH_TARGET_ENV not in runner
 
 
 @pytest.mark.parametrize('watchTarget', [
@@ -169,12 +173,12 @@ def test_RunnerContract_TheFixedEntryPointTakesTheFixtureArgumentsAndSettings():
 def test_Watch_WithoutTheOptInForThisExactTargetStartsNothing(fxtBSODdet, fxtOptedIn, monkeypatch, tmp_path,
                                                               watchTarget):
     if watchTarget is None:
-        monkeypatch.delenv(bsoddet.WATCH_TARGET_ENV)
+        monkeypatch.delenv(BSODdet.WATCH_TARGET_ENV)
     else:
-        monkeypatch.setenv(bsoddet.WATCH_TARGET_ENV, watchTarget)
+        monkeypatch.setenv(BSODdet.WATCH_TARGET_ENV, watchTarget)
     before = Snapshot(tmp_path)
     fake = FakeRunner()
-    with pytest.raises(bsoddet.WatchRefused, match=bsoddet.WATCH_TARGET_ENV):
+    with pytest.raises(BSODdet.WatchRefused, match=BSODdet.WATCH_TARGET_ENV):
         StartWatch(fxtBSODdet, fake, fxtOptedIn)
     assert (fake.calls, Snapshot(tmp_path), fxtBSODdet.bsodDet.watchCount) == ([], before, 0)
 
@@ -195,9 +199,9 @@ def test_Watch_WithoutTheOptInForThisExactTargetStartsNothing(fxtBSODdet, fxtOpt
 ])
 def test_Watch_RefusesATargetThatIsNotTwoDnsLabels(fxtBSODdet, fxtOptedIn, monkeypatch, ns, vmName):
     # The opt-in names this target, so only the label check refuses it.
-    monkeypatch.setenv(bsoddet.WATCH_TARGET_ENV, f'{ns}/{vmName}')
+    monkeypatch.setenv(BSODdet.WATCH_TARGET_ENV, f'{ns}/{vmName}')
     fake = FakeRunner()
-    with pytest.raises(bsoddet.WatchRefused, match='must be a Kubernetes DNS label'):
+    with pytest.raises(BSODdet.WatchRefused, match='must be a Kubernetes DNS label'):
         StartWatch(fxtBSODdet, fake, fxtOptedIn, ns=ns, vmName=vmName)
     assert fake.calls == []
 
@@ -208,11 +212,11 @@ def test_Watch_RefusesATargetThatIsNotTwoDnsLabels(fxtBSODdet, fxtOptedIn, monke
     pytest.param('armedTimeoutSec', True, 'armedTimeoutSec', id='armed-bool'),
     pytest.param('armedTimeoutSec', '3600', 'armedTimeoutSec', id='armed-string'),
     pytest.param('armedTimeoutSec', 1.5, 'armedTimeoutSec', id='armed-float'),
-    pytest.param('armedTimeoutSec', bsoddet.MAX_ARMED_TIMEOUT_SEC + 1, 'armedTimeoutSec', id='armed-too-long'),
+    pytest.param('armedTimeoutSec', BSODdet.MAX_ARMED_TIMEOUT_SEC + 1, 'armedTimeoutSec', id='armed-too-long'),
     pytest.param('timeoutSec', 0, 'timeoutSec', id='timeout-zero'),
     pytest.param('timeoutSec', 3600, 'timeoutSec', id='timeout-not-above-armed'),
     pytest.param('timeoutSec', '60', 'timeoutSec', id='timeout-string'),
-    pytest.param('timeoutSec', bsoddet.MAX_TIMEOUT_SEC + 1, 'timeoutSec', id='timeout-too-long'),
+    pytest.param('timeoutSec', BSODdet.MAX_TIMEOUT_SEC + 1, 'timeoutSec', id='timeout-too-long'),
     pytest.param('evidenceDir', '', 'evidenceDir', id='evidence-empty'),
     pytest.param('evidenceDir', 'relative/evidence', 'evidenceDir', id='evidence-relative'),
     pytest.param('evidenceDir', 'missing', 'evidenceDir', id='evidence-missing'),
@@ -238,13 +242,13 @@ def test_Watch_RefusesAnUnboundedOrInvalidSettingBeforeAnyStart(fxtBSODdet, fxtO
         value = str(path)
     before = Snapshot(tmp_path)
     fake = FakeRunner()
-    with pytest.raises(bsoddet.WatchRefused, match=message):
+    with pytest.raises(BSODdet.WatchRefused, match=message):
         StartWatch(fxtBSODdet, fake, fxtOptedIn, **{field: value})
     assert (fake.calls, Snapshot(tmp_path)) == ([], before)
 
 
 @pytest.mark.parametrize(('overrides', 'imageEnv', 'waitBound'), [
-    pytest.param({}, {}, 3600 + bsoddet.RUNNER_OVERHEAD_SEC, id='defaults'),
+    pytest.param({}, {}, 3600 + BSODdet.RUNNER_OVERHEAD_SEC, id='defaults'),
     pytest.param({'armedTimeoutSec': 900, 'timeoutSec': 1200, 'recoveryImage': PINNED_IMAGE},
                  {'BSOD_DET__RECOVERY__IMAGE': PINNED_IMAGE}, 1200, id='explicit'),
 ])
@@ -332,10 +336,10 @@ def test_Watch_DoesNotFollowASymlinkedSummary(fxtBSODdet, fxtOptedIn, tmp_path):
 
 
 @pytest.mark.parametrize(('outcomes', 'exitCode', 'events'), [
-    pytest.param(('timeout', 143), 143, [('wait', 60), ('terminate', None), ('wait', bsoddet.TERMINATE_GRACE_SEC)],
+    pytest.param(('timeout', 143), 143, [('wait', 60), ('terminate', None), ('wait', BSODdet.TERMINATE_GRACE_SEC)],
                  id='ends-after-term'),
     pytest.param(('timeout', 'timeout', -9), -9,
-                 [('wait', 60), ('terminate', None), ('wait', bsoddet.TERMINATE_GRACE_SEC), ('kill', None),
+                 [('wait', 60), ('terminate', None), ('wait', BSODdet.TERMINATE_GRACE_SEC), ('kill', None),
                   ('wait', None)], id='killed-after-grace'),
 ])
 def test_Watch_EndsOnlyItsOwnRunnerWhenItsBoundExpires(fxtBSODdet, fxtOptedIn, outcomes, exitCode, events):
@@ -352,8 +356,8 @@ def test_Watch_EndsItsRunnerAndReRaisesWhenTheWaitIsInterrupted(fxtBSODdet, fxtO
     fake = FakeRunner(outcomes=(KeyboardInterrupt(), 130))
     with pytest.raises(KeyboardInterrupt):
         StartWatch(fxtBSODdet, fake, fxtOptedIn)
-    assert fake.events == [('wait', 3600 + bsoddet.RUNNER_OVERHEAD_SEC), ('terminate', None),
-                           ('wait', bsoddet.TERMINATE_GRACE_SEC)]
+    assert fake.events == [('wait', 3600 + BSODdet.RUNNER_OVERHEAD_SEC), ('terminate', None),
+                           ('wait', BSODdet.TERMINATE_GRACE_SEC)]
 
 
 def test_Watch_KeepsOneOutputFilePerCall(fxtBSODdet, fxtOptedIn, tmp_path):
@@ -382,8 +386,133 @@ def test_Watch_RefusesARunnerThatIsNotExecutable(fxtBSODdet, fxtOptedIn, monkeyp
     notExecutable = tmp_path / 'bsod-runner.sh'
     notExecutable.write_text('# not executable\n', encoding='utf-8')
     notExecutable.chmod(0o644)
-    monkeypatch.setattr(bsoddet, 'RUNNER_SCRIPT', notExecutable)
+    monkeypatch.setattr(BSODdet, 'RUNNER_SCRIPT', notExecutable)
     fake = FakeRunner()
-    with pytest.raises(bsoddet.WatchRefused, match='not executable'):
+    with pytest.raises(BSODdet.WatchRefused, match='not executable'):
         StartWatch(fxtBSODdet, fake, fxtOptedIn)
     assert fake.calls == []
+
+
+# Parity with the BSODdet unit cases of public redhat-chaos/lp-chaos pull request #16, adapted to this watch-only
+#   fixture; README.md maps every upstream case to these, to an existing case or to an exclusion.
+
+
+def test_CfgBSODdet_DefaultsCarryNoOptionEnvironmentOrKubeconfigSetting():
+    # Only the target, the evidence directory and bounded deadlines can be configured, and none has a discovered
+    #   default: there is no watcher-option, extra-environment, kubeconfig or install-path setting.
+    assert {field.name: field.default for field in dataclasses.fields(BSODdet.CfgBSODdet)} == {
+        'ns': '', 'vmName': '', 'evidenceDir': '', 'armedTimeoutSec': 3600, 'timeoutSec': None, 'recoveryImage': '',
+    }
+
+
+@pytest.mark.parametrize('name', [
+    'BSOD_DET__EVIDENCE__MOUNT', 'BSOD_DET__EVIDENCE__DIR', 'BSOD_DET__NAMESPACE', 'BSOD_DET__VM__NAME',
+])
+def test_FxtBSODdet_TakesNothingFromTheEnvironment(request, monkeypatch, tmp_path, name):
+    monkeypatch.setenv(name, str(tmp_path) if 'EVIDENCE' in name else 'ambient-value')
+    assert request.getfixturevalue('fxtBSODdet').cfg == BSODdet.CfgBSODdet()
+    # Not at import either: a fresh copy of the module, loaded with the variable set (its import runs nothing), has
+    #   the same empty defaults.
+    fresh = LoadModule(BSODdet.__file__, 'bsod_detector_bsoddet_fresh_copy')
+    assert dataclasses.asdict(fresh.CfgBSODdet()) == dataclasses.asdict(BSODdet.CfgBSODdet())
+
+
+@pytest.mark.parametrize('field', ['cfg', 'bsodDet'])
+def test_FxtBSODdet_GivesAFrozenObjectWhoseRunnerUsesItsConfiguration(request, field):
+    fixtureObject = request.getfixturevalue('fxtBSODdet')
+    assert [item.name for item in dataclasses.fields(fixtureObject)] == ['cfg', 'bsodDet']
+    assert fixtureObject.bsodDet.cfg is fixtureObject.cfg
+    original = getattr(fixtureObject, field)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(fixtureObject, field, object())
+    assert getattr(fixtureObject, field) is original
+
+
+def test_BSODdet_StoresItsSettingsAndKeepsConfigurationAndResultsFrozen(tmp_path):
+    (cfg, fake) = (BSODdet.CfgBSODdet(**TARGET), FakeRunner())
+    bsodDet = BSODdet.BSODdet(cfg, tmp_path, popen=fake)
+    assert (bsodDet.cfg is cfg, bsodDet.logDir, bsodDet.popen is fake, bsodDet.watchCount) == (True, tmp_path, True, 0)
+    result = BSODdet.WatchResultBSODdet(exitCode=1, isTimedOut=False, isKilled=False, runId=None, outDir=None,
+                                        summary=None, logPath=tmp_path / 'bsod-runner--1.log')
+    for (instance, field) in ((cfg, 'ns'), (result, 'summary')):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(instance, field, 'changed')
+    assert fake.calls == []
+
+
+def test_Watch_ReadsTheSummaryOnlyAfterTheRunnerEndsAndLogsTheOutcome(fxtBSODdet, fxtOptedIn, monkeypatch, caplog):
+    fake = FakeRunner(outcomes=(0,), onStart=lambda fake, kwargs: WriteRun(
+        fxtOptedIn, summary={'ok': True, 'runId': RUN_ID}))
+    readSummary = BSODdet.ReadSummary
+
+    def ReadAfterTheRunnerEnded(outDir):
+        assert fake.events == [('wait', 3600 + BSODdet.RUNNER_OVERHEAD_SEC)]
+        return readSummary(outDir)
+
+    monkeypatch.setattr(BSODdet, 'ReadSummary', ReadAfterTheRunnerEnded)
+    caplog.set_level(logging.INFO, logger=BSODdet.__name__)
+    result = StartWatch(fxtBSODdet, fake, fxtOptedIn)
+    assert (result.isPassed, result.summary) == (True, {'ok': True, 'runId': RUN_ID})
+    assert [record.getMessage() for record in caplog.records if record.name == BSODdet.__name__] == [
+        f'bsod-runner.sh exited (0, timed out: False, killed: False); run {RUN_ID}, log {result.logPath}',
+    ]
+
+
+class ReadOnlyEnviron(collections.abc.Mapping):
+    '''A read-only copy of the environment: any write by the code under test raises TypeError.'''
+
+    def __init__(self, values) -> None:
+        self.values = dict(values)
+
+    def __getitem__(self, name):
+        return self.values[name]
+
+    def __iter__(self):
+        return iter(self.values)
+
+    def __len__(self) -> int:
+        return len(self.values)
+
+
+def test_Watch_AppliesOverridesToOneCallAndLeavesTheEnvironmentUnchanged(fxtBSODdet, fxtOptedIn):
+    configured = BSODdet.CfgBSODdet(**TARGET, evidenceDir=str(fxtOptedIn))
+    fxtBSODdet.bsodDet.cfg = configured
+    fakes = (FakeRunner(outcomes=(1,)), FakeRunner(outcomes=(1,), pid=FAKE_PID + 1))
+    # Read-only only around the calls: pytest itself updates the environment between test phases.
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(os, 'environ', ReadOnlyEnviron(os.environ))
+        for (fake, overrides) in zip(fakes, ({'armedTimeoutSec': 900}, {})):
+            fxtBSODdet.bsodDet.popen = fake
+            fxtBSODdet.bsodDet.Watch(**overrides)
+    assert [fake.calls[0][1]['env']['BSOD_DET__ARMED__TIMEOUT'] for fake in fakes] == ['900', '3600']
+    assert fxtBSODdet.bsodDet.cfg is configured
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason='root reads a file whatever its mode')
+def test_Watch_ReturnsNoSummaryWhenTheSummaryCannotBeRead(fxtBSODdet, fxtOptedIn):
+    def OnStart(fake, kwargs):
+        (WriteRun(fxtOptedIn, summary={'ok': True, 'runId': RUN_ID}) / 'evidence-summary.json').chmod(0)
+
+    result = StartWatch(fxtBSODdet, FakeRunner(outcomes=(0,), onStart=OnStart), fxtOptedIn)
+    assert (result.exitCode, result.runId, result.summary, result.isPassed) == (0, RUN_ID, None, False)
+
+
+@pytest.mark.parametrize(('name', 'value'), [
+    pytest.param('watchOpts', ['--no-restart'], id='watcher-options'),
+    pytest.param('bsodDetEnv', {'BSOD_DET__ARMED__TIMEOUT': '900'}, id='extra-environment'),
+    pytest.param('kCfg', '/synthetic/kubeconfig', id='kubeconfig'),
+    pytest.param('rootPath', '/synthetic/bsodDet', id='install-path'),
+    pytest.param('artRoot', '/synthetic/evidence', id='artifact-root'),
+    pytest.param('fxtInf', {}, id='fixture-settings'),
+    pytest.param('testPars', {'vmName': 'win-test-vm'}, id='test-parameters'),
+    pytest.param('mode', 'watch', id='mode'),
+])
+def test_FxtBSODdet_RefusesSettingsItDoesNotSupportBeforeAnyStart(fxtBSODdet, fxtOptedIn, tmp_path, name, value):
+    # At fixture setup (indirect parametrization builds CfgBSODdet) and per call: no option, environment, kubeconfig
+    #   or mode reaches the runner, and nothing is started or written.
+    with pytest.raises(TypeError):
+        BSODdet.CfgBSODdet(**{name: value})
+    (before, fake) = (Snapshot(tmp_path), FakeRunner())
+    with pytest.raises(TypeError):
+        StartWatch(fxtBSODdet, fake, fxtOptedIn, **{name: value})
+    assert (fake.calls, fxtBSODdet.bsodDet.watchCount, Snapshot(tmp_path)) == ([], 0, before)

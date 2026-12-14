@@ -8,7 +8,7 @@ when the operator's opt-in (the BSOD_DET__FXT__WATCH_TARGET environment variable
 `--mode watch`. The runner and its helpers then do the work as documented for the runner; the fixture adds no command,
 option, credential, guest call or VM lifecycle action of its own.
 
-Guide: apps/bsod-detector/test/bsod_fixture/README.md.
+Guide: apps/bsod-detector/test/Pytest/docs/guide--BSODdet.md.
 '''
 import dataclasses
 import json

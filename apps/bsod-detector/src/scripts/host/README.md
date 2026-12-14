@@ -331,7 +331,7 @@ fails the summary.
 
 ## Execution Flow (Passive Watch)
 
-The [watch-fixture sequence](../../../test/bsod_fixture/README.md#sequence) shows the same run as a sequence,
+The [watch-fixture sequence](../../../test/Pytest/docs/guide--BSODdet.md#sequence) shows the same run as a sequence,
 including a failed preflight and the armed deadline.
 
 ```
