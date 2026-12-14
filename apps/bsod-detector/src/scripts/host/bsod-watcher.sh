@@ -3,9 +3,9 @@ set -euxo pipefail; shopt -s inherit_errexit
 umask 077
 # Passive crash watcher for one Windows guest VM on OpenShift Virtualization. Phases (Main): preflight -> arm -> watch -> respond | expired.
 #   preflight  Run preflight-rhov.sh into a new run directory, or accept the metadata it already wrote (--metadata, --run-id).
-#   arm        Check the guest agent, start the pvpanic event watch and publish --ready-file.
-#   watch      Ping the guest agent; after missed pings reliability.py decides whether the evidence shows a crash.
-#   respond    Capture evidence, wait for the dump and the event logs, stop the VM and run the offline extractor.
+#   arm        Ping the guest through bridge--host-guest.py, start the pvpanic event watch and publish --ready-file.
+#   watch      Ping the guest through the bridge; after missed pings reliability.py decides whether the evidence shows a crash.
+#   respond    Capture evidence, wait for the dump, stop the VM and run the offline extractor.
 #   expired    No crash before the armed timeout: record it, write the summary and exit 1.
 # The VM is never restarted. Options: see ParseArgs (--help prints a short usage). Environment names and defaults: see cfgArr below.
 
@@ -20,8 +20,8 @@ typeset -A cfgArr=(
     [metadata]=''                   # --metadata: metadata already written by preflight-rhov.sh (requires --run-id)
     [runId]=''                      # --run-id; generated when absent and preflight runs here
     [readyFile]=''                  # --ready-file: receives the run ID once armed
-    [summaryMode]='natural-rhov'    # --intentional selects intentional-rhov
-    [interval]=5                    # --interval: seconds between guest-agent pings and dump progress samples
+    [summaryMode]='natural-rhov'    # reliability.py write-summary mode of this passive watcher (fixed)
+    [interval]=5                    # --interval: seconds between bridge pings and dump progress samples
     [miss]=2                        # --miss: missed pings before the crash decision
     [quiesceWait]=900               # --quiesce-wait: seconds to wait for crash dump writes to quiesce
     [idleSamples]=3                 # --idle-samples: idle disk samples that count as quiesced
@@ -39,11 +39,16 @@ typeset -A cfgArr=(
     [preflightTimeout]="${BSOD_DET__TIMEOUT__PREFLIGHT:-${BSOD_DET__PREFLIGHT__TIMEOUT:-300}}"  # (BSOD_DET__PREFLIGHT__TIMEOUT)
     [captureTimeout]="${BSOD_DET__TIMEOUT__CAPTURE:-${BSOD_DET__CAPTURE__TIMEOUT:-300}}"        # (BSOD_DET__CAPTURE__TIMEOUT)
     [memoryTimeout]="${BSOD_DET__TIMEOUT__MEMORY:-${BSOD_MEMORY_CAPTURE_TIMEOUT:-1800}}"        # (BSOD_MEMORY_CAPTURE_TIMEOUT)
-    # Helper override (tests); BSOD_DET__GUEST_AGENT__BIN likewise replaces bridge--host-guest.py below.
+    [recoveryTimeout]="${BSOD_DET__TIMEOUT__RECOVERY:-3600}"                                    # offline extraction
+    # Helper override (tests).
     [hostSignalsBin]="${BSOD_DET__HOST_SIGNALS__BIN:-${scriptDir}/collect-host-signals.sh}"
 )
-typeset -a guestAgentArr=(python3 "${scriptDir}/bridge--host-guest.py")
-[[ -z "${BSOD_DET__GUEST_AGENT__BIN:-}" ]] || guestAgentArr=("${BSOD_DET__GUEST_AGENT__BIN}")
+# Commands reach the guest only through bridge--host-guest.py next to this script (ValidateTools requires it); PrepareRun exports
+# its target.
+typeset bridgeScript="${scriptDir}/bridge--host-guest.py"
+# Seconds allowed for reliability.py to read the extraction archive, and for the evidence summary, which reads every
+# artifact in full (the memory dump and the archive can each be many GiB).
+typeset -ri evidenceCheckTimeout=900
 
 # Run state, set while the watcher runs.
 typeset -A metaArr=()               # Validated preflight metadata fields.
@@ -72,8 +77,9 @@ function RecordError () {
     Log "ERROR [${stage}]: $*"
 }
 function WriteSummary () {
-    RunTimed 60 python3 "${scriptDir}/reliability.py" write-summary --out "${outDir}" --stage-errors "${stageErrors}" \
-        --mode "${cfgArr[summaryMode]}" --vm "${cfgArr[vm]}" --namespace "${cfgArr[ns]}" --run-id "${runId}" --filename evidence-summary.json
+    RunTimed "${evidenceCheckTimeout}" python3 "${scriptDir}/reliability.py" write-summary --out "${outDir}" \
+        --stage-errors "${stageErrors}" --mode "${cfgArr[summaryMode]}" --vm "${cfgArr[vm]}" \
+        --namespace "${cfgArr[ns]}" --run-id "${runId}" --filename evidence-summary.json
 }
 function StopProgressMonitor () {
     [[ -n "${progressPid}" ]] || return 0
@@ -101,9 +107,6 @@ function Cleanup () {
     fi
     [[ -z "${runDir}" ]] || rm -rf "${runDir}"
     [[ -z "${outDir}" ]] || rm -f "${outDir}/.domain-bsod.xml.tmp"
-    # Remove guestfish download caches (file.0x*) left in the application tree or /tmp.
-    find "${scriptDir}/../.." -maxdepth 5 -name 'file.0x*' -type f -delete 2>/dev/null || true
-    find /tmp -maxdepth 2 -name 'file.0x*' -type f -delete 2>/dev/null || true
     true
 }
 function OnSignal () {
@@ -133,9 +136,8 @@ function ParseArgs () {
           (--recovery-image) cfgArr[recoveryImage]="${2:?}"; shift 2;;
           (--memory-dump-pvc) cfgArr[memoryPvc]="${2:?}"; shift 2;;
           (--disk-target) cfgArr[diskTarget]="${2:?}"; shift 2;;
-          (--intentional) cfgArr[summaryMode]='intentional-rhov'; shift;;
           (--no-restart)
-            # Deprecated: still accepted because external callers such as bsod-pipeline/bsod-runner.sh pass it. The VM is never restarted.
+            # Deprecated no-op, still accepted for older callers that pass it. The VM is never restarted.
             echo 'bsod-watcher: WARN: --no-restart is deprecated and has no effect; the watcher never restarts the VM' >&2
             shift;;
           (-h|--help)
@@ -152,6 +154,7 @@ function ValidateTools () {
     for tool in oc virtctl jq python3 setsid timeout; do
         command -v "${tool}" >/dev/null || Die "required local tool '${tool}' is not installed"
     done
+    [[ -r "${bridgeScript}" ]] || Die "required helper missing: ${bridgeScript} (the watcher reaches the guest only through it)"
     true
 }
 function ValidateConfig () {
@@ -161,7 +164,7 @@ function ValidateConfig () {
         Die 'BSOD_DET__TIMEOUT__ARMED (or legacy BSOD_DET__ARMED__TIMEOUT) must be set by the caller, e.g. bsod-runner.sh'
     # Counts and the budgets used in shell arithmetic must be plain positive integers; the preflight and capture budgets only
     # reach timeout(1), which also accepts suffixed durations.
-    for key in interval miss quiesceWait idleSamples armedTimeout memoryTimeout; do
+    for key in interval miss quiesceWait idleSamples armedTimeout memoryTimeout recoveryTimeout; do
         [[ "${cfgArr[${key}]}" =~ ^[1-9][0-9]*$ ]] || Die 'all timeout/count values must be positive integers'
     done
     if [[ -n "${cfgArr[metadata]}" ]]; then
@@ -233,9 +236,8 @@ function PrepareRun () {
         ReadMetadata
     fi
     [[ "${metaArr[namespace]}" == "${cfgArr[ns]}" && "${metaArr[vm]}" == "${cfgArr[vm]}" ]] || Die 'metadata target does not match watcher target'
-    # Consumed by bridge--host-guest.py.
-    export BSOD_DET__NS="${cfgArr[ns]}" BSOD_DET__VM__NAME="${cfgArr[vm]}" \
-        BSOD_DET__POD__NAME="${metaArr[launcherPod]}"
+    # Target of bridge--host-guest.py. It derives the domain <ns>_<vm>, which is what preflight-rhov.sh records as .domain.
+    export BSOD_DET__NS="${cfgArr[ns]}" BSOD_DET__VM__NAME="${cfgArr[vm]}" BSOD_DET__POD__NAME="${metaArr[launcherPod]}"
     mkdir -p "${outDir}"; chmod 0700 "${outDir}"
     stageErrors="${outDir}/stage-errors.jsonl"; : > "${stageErrors}"; chmod 0600 "${stageErrors}"
     pipelineLog="${outDir}/watcher.log"; : > "${pipelineLog}"; chmod 0600 "${pipelineLog}"
@@ -248,7 +250,7 @@ function PrepareRun () {
 function Arm () {
     # Arming failures keep the stage name `preflight`: stage names are part of the evidence summary contract.
     Log "preflight passed; preparing watcher for ${cfgArr[ns]}/${cfgArr[vm]} (run=${runId}, disk=${metaArr[diskTarget]})"
-    RunTimed 15 "${guestAgentArr[@]}" ping >/dev/null 2>&1 || Fatal preflight 'qemu guest agent became unavailable before arming'
+    RunTimed 15 python3 "${bridgeScript}" ping >/dev/null 2>&1 || Fatal preflight 'bridge--host-guest.py ping failed before arming'
     setsid timeout --signal=TERM --kill-after=5 "${cfgArr[armedTimeout]}" oc --request-timeout="${cfgArr[armedTimeout]}s" get events \
         -n "${cfgArr[ns]}" --watch-only --field-selector "reason=Panicked,involvedObject.name=${cfgArr[vm]}" -o name \
         >"${pvpanicFile}" 2>>"${pipelineLog}" &
@@ -258,7 +260,7 @@ function Arm () {
         typeset readyTmp="${cfgArr[readyFile]}.tmp.$$"
         printf '%s\n' "${runId}" > "${readyTmp}"; chmod 0600 "${readyTmp}"; mv -f "${readyTmp}" "${cfgArr[readyFile]}"
     fi
-    Log 'qemu guest agent and event watch healthy; watcher armed'
+    Log 'bridge--host-guest.py ping and event watch healthy; watcher armed'
 }
 
 # ==== Phase: watch ====
@@ -272,7 +274,7 @@ function Watch () {
     typeset -i deadline=$((SECONDS + cfgArr[armedTimeout]))
     typeset -a flagArr=()
     while ((SECONDS < deadline)); do
-        if RunTimed 15 "${guestAgentArr[@]}" ping >/dev/null 2>&1; then misses=0; sleep "${cfgArr[interval]}"; continue; fi
+        if RunTimed 15 python3 "${bridgeScript}" ping >/dev/null 2>&1; then misses=0; sleep "${cfgArr[interval]}"; continue; fi
         misses=$((misses + 1))
         state="$(oc --request-timeout=10s exec -n "${cfgArr[ns]}" "${metaArr[launcherPod]}" -- virsh domstate "${metaArr[domain]}" 2>/dev/null |
             tr -d '[:space:]' || printf unavailable)"
@@ -378,19 +380,6 @@ function DownloadMemoryDump () {
     typeset target="${1:?}"
     typeset exportName="bsod-memdump-${runId,,}"; exportName="${exportName:0:63}"; exportName="${exportName%-}"
     typeset -i downloadPid=0 downloadStatus=0
-    # Sweep for stale VirtualMachineExports left on this PVC by some earlier, incomplete run (interrupted
-    # before reaching its own DeleteCreatedExport) -- not something this run itself created, since a
-    # completed run always cleans up its own export. A leftover export can keep the PVC claimed and
-    # block a fresh export from this run reaching Ready, so clear any out before creating a new one.
-    typeset staleExports='' staleName=''
-    staleExports="$(oc --request-timeout=30s get virtualmachineexport -n "${cfgArr[ns]}" -o json 2>/dev/null |
-        jq -r --arg pvc "${metaArr[memoryDumpPvc]}" '.items[] | select(.spec.source.name == $pvc) | .metadata.name' || true)"
-    if [[ -n "${staleExports}" ]]; then
-        Log "cleaning up stale VirtualMachineExport(s) on PVC ${metaArr[memoryDumpPvc]}: ${staleExports}"
-        while IFS= read -r staleName; do
-            oc --request-timeout=30s delete virtualmachineexport "${staleName}" -n "${cfgArr[ns]}" --ignore-not-found >>"${pipelineLog}" 2>&1 || true
-        done <<<"${staleExports}"
-    fi
     # `create`, not `apply`: an export of that name that already exists is not this run's, so it is neither changed nor deleted.
     # Only a successful create returns the UID that DeleteCreatedExport requires.
     createdExport="${exportName}"
@@ -410,11 +399,10 @@ function DownloadMemoryDump () {
         return 1
     fi
     Log 'downloading memory dump via virtctl vmexport (unlimited, no hard timeout)...'
-    # --port-forward tunnels the download through the API server directly to the export pod, bypassing
-    # the OpenShift Router (and its HAProxy `timeout server 30s` default on the virt-exportproxy Route)
-    # entirely -- the external-route path this previously used was dying with "unexpected EOF" right
-    # around that 30s mark on this cluster's slower/jitterier storage backend.
-    virtctl vmexport download "${exportName}" -n "${cfgArr[ns]}" --output "${target}" --format gzip --port-forward --insecure --keep-vme >>"${pipelineLog}" 2>&1 &
+    # --port-forward tunnels the download through the API server to the exporter pod, bypassing the virt-exportproxy Route,
+    # whose default 30s router server timeout ended slow downloads with "unexpected EOF".
+    virtctl vmexport download "${exportName}" -n "${cfgArr[ns]}" --output "${target}" --format gzip --port-forward --insecure --keep-vme \
+        >>"${pipelineLog}" 2>&1 &
     downloadPid=$!
     while kill -0 "${downloadPid}" 2>/dev/null; do
         sleep 30
@@ -538,14 +526,9 @@ function WaitForDumpMonitor () {
 }
 
 # ==== Phase: respond (stop and recovery) ====
-# Event-log readiness is not something to wait for here: once on_crash=preserve pauses the domain,
-# the guest CPU is frozen and cannot respond to any live probe (oc exec/PowerShell), so a wait loop
-# like this can never succeed -- it would just burn its whole budget every run. There is also nothing
-# to wait FOR: a BSOD/bugcheck is an instant, total OS halt, not a graceful shutdown, so System.evtx
-# and Application.evtx are already in their final state the moment the crash happens. The actual
-# extraction reads them directly off the guest disk offline (StopVMAndRecover -> guestfish copy-out
-# of /Windows/System32/winevt/Logs/{System,Application}.evtx and /pagefile.sys -> MEMORY.DMP), which
-# does not depend on this step at all.
+# No live wait for the Windows event logs: commands reach the guest only through bridge--host-guest.py, and the respond phase
+# starts only after the guest stopped answering its pings. The extractor reads System.evtx and Application.evtx offline from the
+# guest disk once the VM is stopped.
 function ReleaseProbe () {
     # ReleaseProbe DEADLINE oc-get-args...: `oc get` in the VM namespace within the time left before DEADLINE (a SECONDS value);
     # returns 124 without a request when no time is left.
@@ -589,10 +572,35 @@ function StopVMAndRecover () {
     ((SECONDS <= deadline)) || Fatal stop 'VM stop and recovery readiness confirmed only after the 120s deadline'
     Log "VM stopped, virt-launcher pod gone, guest PVC ${metaArr[guestPvc]} Bound; starting the offline extraction"
     [[ -x "${recoveryBin}" ]] || Fatal recovery "recovery script missing: ${recoveryBin}"
-    "${recoveryBin}" --metadata "${metadataFile}" >>"${pipelineLog}" 2>&1 || Fatal
+    # Bounded, so a hung extraction cannot hold the run. Its exit status alone proves nothing (it can return 0
+    # without an archive, or with an empty or partial one), so only a complete archive written by this run counts.
+    : > "${runDir}/extraction-start"
+    RunTimed "${cfgArr[recoveryTimeout]}" "${recoveryBin}" --metadata "${metadataFile}" >>"${pipelineLog}" 2>&1 ||
+        Fatal recovery "offline extraction failed with status $? (124: BSOD_DET__TIMEOUT__RECOVERY expired)"
+    CheckExtractionArchive "${runDir}/extraction-start"
     Log 'waiting for recovery artifacts to stabilize...'
     sleep 10
     WriteSummary
+}
+
+# CheckExtractionArchive MARKER: the run directory must hold exactly one guest-fs--crash-info--<partition>.tgz newer
+# than MARKER (written just before the extraction started), and reliability.py's read-only archive check (it extracts
+# nothing) must accept it; otherwise Fatal. A file the check rejects is left in place for inspection.
+function CheckExtractionArchive () {
+    typeset marker="${1:?}" archive='' result=''
+    typeset -a archiveArr=()
+    for archive in "${outDir}"/guest-fs--crash-info--*.tgz; do
+        if [[ -f "${archive}" && ! -L "${archive}" && "${archive}" -nt "${marker}" ]]; then
+            archiveArr+=("${archive}")
+        fi
+    done
+    ((${#archiveArr[@]} == 1)) ||
+        Fatal recovery "offline extraction wrote ${#archiveArr[@]} new guest-fs--crash-info archives, expected 1"
+    result="$(RunTimed "${evidenceCheckTimeout}" python3 "${scriptDir}/reliability.py" validate-artifact \
+        --type archive --path "${archiveArr[0]}")" ||
+        Fatal recovery "extraction archive ${archiveArr[0]##*/} failed the read-only check (status $?): ${result}"
+    Log "extraction archive ${archiveArr[0]##*/} is complete"
+    true
 }
 
 # ==== Phase: respond (sequence) ====
@@ -626,5 +634,3 @@ trap Cleanup EXIT
 trap 'OnSignal 130' INT
 trap 'OnSignal 143' TERM
 Main "$@"
-
-true

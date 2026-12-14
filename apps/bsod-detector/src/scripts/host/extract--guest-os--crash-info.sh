@@ -23,7 +23,7 @@ done
 }
 
 typeset tool=''
-for tool in oc jq; do
+for tool in oc jq virtctl; do
     command -v "${tool}" 1> /dev/null || {
         : "Required tool missing: ${tool}"
         false
@@ -86,19 +86,43 @@ function FindNTFS () {
 }
 
 function Cleanup () {
-    typeset podName="${1:?}"; (($#)) && shift
-    [ -z "${podName}" ] || {
-        oc -n "${ns}" delete "pod/${podName}" \
+    typeset -i es="${1?}"; (($#)) && shift
+    typeset -i hlprPodPid="${1?}"; (($#)) && shift
+    typeset -i hlprPodStdIn="${1?}"; (($#)) && shift
+    typeset hlprPodName="${1?}"; (($#)) && shift
+    typeset -i hlprPodDelES=0 hlprPodES=0
+
+    # An exited `virtctl` already requested deletion of any Pod it created, so
+    # a same-name Pod is then not this run's to delete.
+    ((hlprPodPid)) && kill -0 ${hlprPodPid} || hlprPodName=''
+    # EOF ends the `virtctl guestfs` child process, then deletes its helper.
+    ((hlprPodStdIn)) && exec {hlprPodStdIn}>&-
+    # On clean exit, close the `virtctl guestfs` child process first, then
+    # ensure the helper Pod is deleted.
+    # On failure exit, delete the helper Pod first, in case the
+    # `virtctl guestfs` child process is still waiting (hence not yet reading
+    # its STDIN).
+    ((es)) || ((! hlprPodPid)) || wait "${hlprPodPid}" || hlprPodES=$?
+    [ -z "${hlprPodName}" ] || {
+        oc -n "${ns}" delete "pod/${hlprPodName}" \
             --ignore-not-found \
             --timeout=60s \
-            --wait=true
+            --wait=true ||
+        hlprPodDelES=$?
     }
-    true
+    ((! es)) || ((! hlprPodPid)) || wait "${hlprPodPid}" || hlprPodES=$?
+
+    ((hlprPodDelES)) && return ${hlprPodDelES}
+    ((hlprPodES)) && return ${hlprPodES}
+    return ${es}
 }
 
-typeset helperPod="guest-fs--ntfs--$(date -u +'%s')-$$"
+typeset hlprPod="libguestfs-tools-${guestPVC}"
 typeset helperPodCtr='libguestfs'
-trap 'Cleanup "${helperPod}"' EXIT
+typeset defCtrImg='quay.io/kubevirt/libguestfs-tools:20261112_5c3989e66e'
+typeset podRef=''
+typeset -i guestfsPid=0 guestfsStdIn=0
+trap 'Cleanup $? ${guestfsPid} ${guestfsStdIn} "${hlprPod}"' EXIT
 
 jq -es '
     ((length == 1) and (.[0].status.printableStatus == "Stopped"))
@@ -106,99 +130,40 @@ jq -es '
     oc -n "${ns}" get vm/"${vm}" -o json
 ) 1> /dev/null
 
-{
-    oc create -f - --dry-run=client -o json --save-config |
-    jq -c \
-        --arg name "${helperPod}" \
-        --arg ns "${ns}" \
-        --arg ctrName "${helperPodCtr}" \
-        --arg ctrImg "${BSOD_DET__GUEST_FS__CTR_IMG:-quay.io/konveyor/oadp-vmfr-access:latest}" \
-        --arg pvc "${guestPVC}" \
-        '
-            .metadata|=(
-                .name=$name |
-                .namespace=$ns
-            ) |
-            .spec|=(
-                .containers[0]|=(
-                    .name=$ctrName |
-                    .image=$ctrImg
-                ) |
-                .volumes[0].persistentVolumeClaim.claimName=$pvc
-            )
-        '
-} 0<<'ocEOF' | oc apply -f -
-apiVersion: v1
-kind: Pod
-metadata:
-  labels:
-    app: bsod--guest-fs--extraction
-  name: guest-fs--ntfs
-  namespace: ''
-spec:
-  automountServiceAccountToken: false
-  containers:
-    - name: ''
-      image: ''
-      imagePullPolicy: Always
-      command:
-        - /bin/bash
-        - -c
-      args:
-        - exec tail -f /dev/null
-      workingDir: /tmp/guestfs
-      env:
-        - name: LIBGUESTFS_BACKEND
-          value: direct
-        - name: LIBGUESTFS_BACKEND_SETTINGS
-          value: force_kvm
-        - name: LIBGUESTFS_TMPDIR
-          value: /tmp/guestfs
-        - name: LIBGUESTFS_CACHEDIR
-          value: /tmp/guestfs
-        - name: HOME
-          value: /home/guestfs
-      securityContext:
-        allowPrivilegeEscalation: false
-        capabilities:
-          drop:
-            - ALL
-      resources:
-        requests:
-          memory: 512Mi
-          cpu: 500m
-          devices.kubevirt.io/kvm: "1"
-        limits:
-          memory: 2Gi
-          cpu: 2000m
-          devices.kubevirt.io/kvm: "1"
-      volumeDevices:
-        - name: vm-disk
-          devicePath: /dev/vda
-      volumeMounts:
-        - name: guest-fs--tmp
-          mountPath: /tmp/guestfs
-        - name: guest-fs--home
-          mountPath: /home/guestfs
-  restartPolicy: Never
-  securityContext:
-    runAsNonRoot: true
-    seccompProfile:
-      type: RuntimeDefault
-  volumes:
-    - name: vm-disk
-      persistentVolumeClaim:
-        claimName: ''
-        readOnly: true
-    - name: guest-fs--tmp
-      emptyDir: {}
-    - name: guest-fs--home
-      emptyDir: {}
-ocEOF
+# The `virtctl guestfs` names the helper Pod as `libguestfs-tools-<pvc>`.
+# Do NOT adopt or delete a same-name Pod that existed before this run.
+podRef="$(oc -n "${ns}" get -o name "Pod/${hlprPod}" --ignore-not-found)"
+[ -z "${podRef}" ] || {
+    : "Pre-existing helper Pod: ${podRef}"
+    false
+}
+coproc guestfsProc {
+    exec virtctl -n "${ns}" guestfs \
+        --vm "${vm}" \
+        --image "${BSOD_DET__GUEST_FS__CTR_IMG:-${defCtrImg}}" \
+        "${guestPVC}" \
+        1>&2
+}
+# shellcheck disable=SC2154 # Set by the `coproc` builtin.
+guestfsPid=${guestfsProc_PID}
+# When the `coproc` process is terminated and reaped, Bash also closes the
+# parent's write end of its STDIN pipe, `${guestfsProc[1]}`, freeing that FD
+# for reuse. If only the FD number was stored in another variable, that
+# variable may now refer to a closed or reused FD. A safer approach is to
+# duplicate the pipe's write end into another FD and close the original.
+# This new FD remains open in the parent even after the coprocess is reaped.
+# The following redirection opens a new unused FD (>=10), stores its number
+# in the given variable and, through the trailing '-', closes the original
+# `coproc` write FD.
+exec {guestfsStdIn}>&"${guestfsProc[1]}"-
 
-oc -n "${ns}" wait "pod/${helperPod}" \
+oc -n "${ns}" wait "pod/${hlprPod}" \
+    --for=create \
+    --timeout=60s 1> /dev/null
+oc -n "${ns}" wait "pod/${hlprPod}" \
     --for=condition=Ready \
     --timeout=180s 1> /dev/null
+kill -0 ${guestfsPid} # Ensure the `virtctl guestfs` process is alive.
 
 typeset -A fileArr=(
     [/pagefile.sys]='/MEMORY.DMP'
@@ -213,7 +178,7 @@ while IFS= read -r ntfsPart; do
     typeset src='' dst=''
 
     {
-        oc -n "${ns}" exec "pod/${helperPod}" \
+        oc -n "${ns}" exec "Pod/${hlprPod}" \
             -c "${helperPodCtr}" \
             -- \
             guestfish \
@@ -233,7 +198,7 @@ while IFS= read -r ntfsPart; do
         dst="${podTmp}${dst}"
         while [[ "${dst}" == */ ]]; do dst="${dst%/}"; done
         {
-            oc -n "${ns}" exec "pod/${helperPod}" \
+            oc -n "${ns}" exec "Pod/${hlprPod}" \
                 -c "${helperPodCtr}" \
                 -- \
                 bash -o pipefail -O inherit_errexit -euxc '
@@ -260,12 +225,12 @@ while IFS= read -r ntfsPart; do
     done
     {
         oc -n "${ns}" exec \
-            "pod/${helperPod}" \
+            "Pod/${hlprPod}" \
             -c "${helperPodCtr}" \
             -- \
             test -d "${podTmp}/" &&
         {
-            oc -n "${ns}" exec "pod/${helperPod}" \
+            oc -n "${ns}" exec "Pod/${hlprPod}" \
                 -c "${helperPodCtr}" \
                 -- \
                 tar zc -C "${podTmp}/" ./ \
@@ -273,7 +238,8 @@ while IFS= read -r ntfsPart; do
             break
         }
     }
-done 0< <(FindNTFS "${helperPod}" "${helperPodCtr}")
+done 0< <(FindNTFS "${hlprPod}" "${helperPodCtr}")
+kill -0 ${guestfsPid} # Ensure the `virtctl guestfs` process is alive.
 
 # Python Code to parse MEMORY.DMP
 # Revisit summary validation when reliability.py is refactored.

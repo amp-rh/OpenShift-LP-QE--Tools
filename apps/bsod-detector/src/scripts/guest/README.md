@@ -1,205 +1,220 @@
-# Windows Golden-Image and Crash-Dump Scripts
+# Guest Scripts
 
-This README documents only these three PowerShell scripts:
+PowerShell scripts that run **inside the Windows guest**. Paths are relative to `apps/bsod-detector/`.
 
-- `golden-image-pre-reboot.ps1` — prepares the Windows guest and forces a reboot.
-- `golden-image-post-reboot.ps1` — checks the guest after reboot, before image sealing.
-- `configure-dumps.ps1` — applies or reports configuration-driven crash-dump settings.
+| Script                        | Purpose                                                                                                                                                   | How it runs                                                                                                                           |
+|-------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------|
+| `configure--OS.ps1`           | Prepare the golden image: crash-dump registry values, page file and, optionally, the VirtIO storage drivers and the QEMU Guest Agent. Safe to run again.  | By hand in an elevated PowerShell session inside the guest. No script in this repository calls it.                                    |
+| `validate-crash-settings.ps1` | Read-only check that the live crash-dump settings match `src/data/crash-control.json`; changes nothing.                                                   | `src/scripts/host/preflight-rhov.sh` through `bridge--host-guest.py psfile` (see [Guest-agent communication](#guest-agent-communication)). |
 
-The descriptions below reflect the supplied script versions. They document what the scripts do; they do not constitute a successful Windows execution or crash-dump test.
+`configure--OS.ps1` is the single golden-image configuration entry point. When a run reports `needReboot: true`,
+restart Windows yourself and run the same script again, without `-task`, to verify the settings (see
+[Restart and re-run behavior](#restart-and-re-run-behavior)). It does not install pvpanic, change the Windows recovery
+settings, set `MinidumpDir` or restart Windows, and its prerequisites (below) stay manual.
 
-## Requirements and Execution Order
+---
 
-- Run the golden-image pair inside the Windows guest from an elevated PowerShell session, in the order shown below.
-- Applying settings with `configure-dumps.ps1` also requires Administrator privileges. Its `-VerifyOnly` mode does not enforce elevation.
-- The pre-reboot script uses Windows disk-image, driver-management, service, registry, and CIM operations. Its preferred VirtIO driver paths are for Windows 11 AMD64; it falls back to a recursive AMD64 INF search.
-- The pre-reboot script needs network access to check the remote VirtIO ISO metadata, even when a local ISO already exists. It downloads the ISO when needed.
-- `configure-dumps.ps1` requires a readable configuration JSON file. In apply mode it also attempts a network download of NotMyFault if the executable is missing; that download is best effort.
-- The pre-reboot script configures a pagefile sized to guest RAM plus 257 MB. Ensure the guest's C: volume has room for it; the script does not check free disk space.
+## `configure--OS.ps1`
 
-```powershell
-# Step 1: Run as Administrator. This script forces a reboot at the end.
-.\golden-image-pre-reboot.ps1
+### Prerequisites
 
-# Step 2: After reboot, run as Administrator before sealing the image.
-.\golden-image-post-reboot.ps1
-```
+- An elevated (Administrator) PowerShell session. The script writes `HKLM:` registry values and the
+  `Win32_ComputerSystem` page-file setting but does not check elevation itself; without it, a needed registry or
+  page-file write fails and the run reports `success: false`.
+- Only with `-task` bit `0x01` or `0x02`: outbound HTTPS access to `fedorapeople.org` and to the hosts it redirects to.
+  The script downloads the current `virtio-win.iso` from
+  `https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/latest-virtio/virtio-win.iso`, following at most
+  four redirects itself and switching each `http://` location to `https://`.
 
-Do not seal if the post-reboot script reports `FAIL` or exits with code 1. It prints a sealing command after its checks pass, but does not execute that command itself.
-
-`configure-dumps.ps1` is a separate apply/verify operation, not an additional mandatory step in the golden-image pair. Its desired values come from its configuration, so they can differ from the fixed golden-image settings.
-
-## 1. golden-image-pre-reboot.ps1
-
-### Purpose and interface
-
-Part 1 of golden-image preparation. It has no declared parameters. Run it as Administrator before sealing the guest. Elevation is stated in the script instructions but is not checked explicitly by the script.
-
-**Warning:** On reaching the end, the script waits five seconds and calls `Restart-Computer -Force`. Save work before running it; there is no confirmation prompt or no-reboot switch.
-
-### Actions, in order
-
-1. Creates `C:\Temp` if needed and selects TLS 1.2 for downloads.
-2. Sends an HTTP HEAD request to the VirtIO ISO endpoint:
-   `https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/latest-virtio/virtio-win.iso`.
-3. Compares the remote `Last-Modified` timestamp against the local `C:\Temp\virtio-win.iso` timestamp. A local timestamp at least as recent skips the download; a missing or older local copy is downloaded with `.NET WebClient`. This is a timestamp comparison, not a checksum or driver-version check.
-4. Mounts the ISO and runs the x86_64 QEMU Guest Agent MSI quietly, waiting for completion and requesting no installer-initiated restart.
-5. Attempts to install both VirtIO storage drivers with `pnputil /add-driver ... /install`:
-   - VirtIO block: preferred relative path `viostor\w11\amd64\viostor.inf`.
-   - VirtIO SCSI: preferred relative path `vioscsi\w11\amd64\vioscsi.inf`.
-   - If a preferred path is missing, searches the ISO recursively for that INF filename and takes the first match whose full path contains `amd64`.
-   - If no match is found, prints a warning and skips that driver.
-6. Notes that SATA uses the Windows inbox `storahci` driver; it does not install it.
-7. Unmounts the ISO, retaining the local ISO for the next timestamp check.
-8. Checks for the `QEMU-GA` service, requests Automatic startup, and attempts to start it if stopped. After a start attempt, waits three seconds and refreshes the service status. A missing service or a service still not Running causes an explicit exit with code 1.
-9. Writes the CrashControl settings listed below and removes the `DedicatedDumpFile` registry value if present.
-10. Writes the pagefile registry configuration listed below.
-11. Waits five seconds and forces a reboot.
-
-### CrashControl settings
-
-Registry path: `HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl`.
-
-| Value | Registry type | Written value |
-|---|---|---|
-| `CrashDumpEnabled` | DWORD | `7` — Automatic memory dump |
-| `AutoReboot` | DWORD | `0` |
-| `AlwaysKeepMemoryDump` | DWORD | `1` |
-| `Overwrite` | DWORD | `1` |
-| `LogEvent` | DWORD | `1` |
-| `DumpFile` | ExpandString | `%SystemRoot%\MEMORY.DMP` |
-| `MinidumpDir` | ExpandString | `%SystemRoot%\Minidump` |
-| `DedicatedDumpFile` | Removed | No dedicated-dump value is retained by this script |
-
-### Pagefile configuration
-
-Registry path: `HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management`.
-
-- Writes `AutomaticManagedPagefile=0` as a DWORD.
-- Reads physical RAM through `Win32_ComputerSystem.TotalPhysicalMemory`.
-- Calculates the configured size as `Round((RAM bytes + 257MB) / 1MB, 0)`.
-- Replaces `PagingFiles` with one MultiString entry: `C:\pagefile.sys <sizeMB> <sizeMB>`.
-- Uses equal initial and maximum sizes. This replaces the configured list rather than preserving additional pagefile entries.
-- Does not create the active pagefile directly: Windows applies the configuration on reboot. The post-reboot script checks the running system.
-
-### Disabled code and validation limits
-
-- The Windows `pvpanic` driver installation and service-key setup are commented out and do not execute.
-- The boot-status policy, recovery, boot-menu, and Windows Recovery Environment modification commands are commented out and do not execute.
-- The script prints installation messages but does not explicitly inspect the MSI process exit code or the storage-driver command exit codes. Its final reboot is not proof that every operation succeeded; use the post-reboot checks.
-- It emits human-readable progress and errors, not a structured JSON report.
-
-## 2. golden-image-post-reboot.ps1
-
-### Purpose and interface
-
-Part 2 of golden-image preparation. It has no declared parameters. Run it as Administrator after the reboot from part 1 and before sealing.
-
-This is primarily a verification script, but it also requests Automatic startup for the QEMU Guest Agent service. It does not attempt to start a stopped service, resize the pagefile, reinstall drivers, or fix CrashControl values.
-
-### Active checks
-
-1. **QEMU Guest Agent:** Requests Automatic startup and checks whether the service is Running. A missing or stopped service marks failure. The startup-type update suppresses errors; there is no separate read-back verification of startup type.
-2. **Storage drivers:** Checks the online driver store for entries whose original filenames contain `viostor` and `vioscsi`. Checks whether the inbox SATA driver exists. Missing drivers generate `WARN` messages rather than marking failure. The warnings note that the matching disk bus may not boot without its driver; a warning is not assurance that every disk bus is supported.
-3. **CrashControl DWORDs:** Compares these five values against the golden-image expectations: `CrashDumpEnabled=7`, `AutoReboot=0`, `AlwaysKeepMemoryDump=1`, `Overwrite=1`, and `LogEvent=1`. Any mismatch marks failure.
-4. **Dedicated dump setting:** Reads `DedicatedDumpFile`. A nonempty value marks failure; a missing or empty value follows the success branch. The stated golden-image policy is for the value to be absent.
-5. **Pagefile management:** Reads `Win32_ComputerSystem.AutomaticManagedPagefile`. Automatic management still enabled marks failure. This checks CIM state, not just the registry value written before reboot.
-6. **Active pagefile:** Reads `Win32_PageFileUsage` for C: entries and checks that `AllocatedBaseSize` is at least `Round(RAM bytes / 1MB, 0) + 257` MB. Reports allocation and current usage on success. An undersized or missing active pagefile marks failure.
-
-### Result and sealing
-
-- `OK` lines describe checks that passed.
-- `WARN` lines do not set the script's failure flag.
-- If any active check sets that flag, the script prints `DO NOT SEAL` and explicitly exits with code 1, instructing the operator to fix issues and rerun part 1.
-- If no check sets the flag, it prints `All checks passed` and the following command:
+### Invocation and options
 
 ```powershell
-sysprep /generalize /oobe /shutdown /quiet
+# Crash-dump registry values and page file only (also the verification run after a restart)
+.\configure--OS.ps1
+
+# Also install the VirtIO storage drivers (0x01) and the QEMU Guest Agent (0x02)
+.\configure--OS.ps1 -task 0x03
 ```
 
-The command is printed only. Sealing remains a separate operator action.
+If the execution policy blocks the direct call, run it under the execution policy approved for that guest.
 
-### Verification boundaries
+`-task` is an integer bit map (default `0x00`); other bits are ignored.
 
-- The `pvpanic` and recovery-setting checks are commented out.
-- `DumpFile` and `MinidumpDir` are written by part 1 but are not checked by this script.
-- It does not verify that configured pagefile initial and maximum sizes match; it checks automatic-management state and the active allocation threshold.
-- It does not trigger a BSOD, verify a generated dump, or produce JSON. Passing these checks is not an end-to-end crash-dump validation.
+| Bit       | Extra task                                                                                                                                                                                                                                                            |
+|-----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `0x01`    | Install the `viostor` (VirtIO block) and `vioscsi` (VirtIO SCSI) drivers from the ISO with `pnputil /add-driver <inf> /install`. The script looks for `<driver>\w11\amd64\<driver>.inf` first, then for the first `amd64` copy of that `.inf` anywhere on the ISO.    |
+| `0x02`    | Install `guest-agent\qemu-ga-x86_64.msi` from the ISO (`msiexec /i ... /quiet /norestart`), then require the `QEMU-GA` service, set it to start automatically, start it if needed and wait up to 30 seconds for it to run; the run fails if it does not.              |
 
-## 3. configure-dumps.ps1
+### What it does
 
-### Purpose
+1. Reads the physical memory size and computes the page-file size: RAM + 257 MiB, rounded to whole MiB. The run fails
+   if the size cannot be read.
+2. Compares each `CrashControl` value (`HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl`) with the value below
+   and writes only those whose data differs:
 
-Applies recommended crash-dump registry settings from configuration, or reports current values with `-VerifyOnly`. It runs in the Windows guest and uses strict mode with terminating error preference.
+   | Value                  | Data                          | Type              |
+   |------------------------|-------------------------------|-------------------|
+   | `CrashDumpEnabled`     | `7` (automatic memory dump)   | `DWord`           |
+   | `AutoReboot`           | `0`                           | `DWord`           |
+   | `AlwaysKeepMemoryDump` | `1`                           | `DWord`           |
+   | `Overwrite`            | `1`                           | `DWord`           |
+   | `LogEvent`             | `1`                           | `DWord`           |
+   | `DumpFile`             | `%SystemRoot%\MEMORY.DMP`     | `ExpandString`    |
 
-Unlike the golden-image pair, its registry path, recommended values, dump-type mapping, and pagefile registry lookup come from configuration rather than a fixed built-in settings table.
+3. Deletes `C:\DedicatedDump.sys` if it exists and removes the `DedicatedDumpFile` value.
+4. Turns off automatic page-file management (`Win32_ComputerSystem.AutomaticManagedPagefile`) and replaces
+   `PagingFiles` with the single entry `<system drive>\pagefile.sys <initial MiB> <maximum MiB>`, so page files on
+   other drives are dropped. Both sizes are at least the computed size; larger sizes of an existing system-drive entry
+   are kept. Nothing is written when the setting already matches.
+5. If nothing so far needs a restart, checks that the active page file on the system drive is at least the computed
+   size.
+6. With bit `0x01` or `0x02` set: downloads the ISO to `%TEMP%\virtio-win.iso` (replacing any file of that name),
+   mounts it, runs the selected installs, then dismounts and deletes it.
+7. With `0x02`: checks the `QEMU-GA` service as described above.
 
-### Parameters
+The values are hard-coded in the script; it does not read `crash-control.json` or any other JSON configuration file.
 
-| Parameter | Meaning |
-|---|---|
-| `-DumpType <string>` | Selects a key from the configuration's `crashDumpTypes`. Defaults to `recommended.crashDumpType`. Valid names depend on the supplied configuration; they are not hard-coded in the script. |
-| `-VerifyOnly` | Reads and compares current settings without registry changes or NotMyFault staging. |
-| `-DataFile <string>` | Path to the required configuration JSON. Supply it when running outside the expected repository layout. |
+### Output
 
-**Configuration dependency:** The script expects `crash-control.json`. Without `-DataFile`, it resolves three levels above its script directory and looks for `src\data\crash-control.json`. The configuration supplies `registryPath`, `recommended.crashDumpType`, `recommended.values`, `crashDumpTypes.<selected type>.CrashDumpEnabled`, and `pageFile.path` / `pageFile.value`. The configuration itself is not documented as an additional script here, and its exact contents were not included in the three script attachments.
+Progress is written with `Write-Host`: section headers, a `Downloading ...` line and lines starting with `OK:` or
+`WARN:`. A failure is written as `FAIL: <message>` to the error stream. The last line, also written with
+`Write-Host`, is a compact JSON object (key order is not fixed):
 
-### Usage
+| Field         | Meaning                                                                                                   |
+|---------------|-----------------------------------------------------------------------------------------------------------|
+| `success`     | `false` when a step failed; the script then exits with status 1.                                          |
+| `needReboot`  | `true` when something the run changed or found needs a restart (see below).                               |
+| `note`        | ``Reboot and re-run WITHOUT `-task TASK` to verify.``, `All settings verified.`, or the failure message.  |
 
-Run apply mode from an elevated PowerShell session. These examples use a placeholder path that must be replaced with the actual configuration location:
+Driver and MSI installation problems are reported as `WARN:` lines and do not set `success` to `false`. A download or
+mount failure, a missing `QEMU-GA` service, or a service that is not running within 30 seconds does.
 
-```powershell
-# Apply the configuration's recommended dump type and registry values.
-.\configure-dumps.ps1 -DataFile '<path-to-configuration-json>'
+### Restart and re-run behavior
 
-# Report current settings without changing them.
-.\configure-dumps.ps1 -VerifyOnly -DataFile '<path-to-configuration-json>'
+The script never restarts Windows. `needReboot` is `true` when the run:
+- wrote a `CrashControl` value or removed `DedicatedDumpFile`,
+- could not delete `C:\DedicatedDump.sys` (it may be locked until the restart),
+- changed the page-file setting, or
+- found the active page file missing or smaller than the computed size.
 
-# Override the dump type with a key present in the configuration.
-.\configure-dumps.ps1 -DumpType '<configured-dump-type-key>' -DataFile '<path-to-configuration-json>'
+Golden-image workflow (a `watch`-mode preflight later runs the validator under the image's own PowerShell execution
+policy, without an override, so that policy must allow the uploaded script):
+1. Run `.\configure--OS.ps1`, with `-task` if the drivers or the guest agent are needed.
+2. If it reports `success: false`, fix the cause given in `note` and run it again with the same `-task`.
+3. If it reports `needReboot: true`, restart Windows yourself and run `.\configure--OS.ps1` again without `-task`.
+   The run is complete when it reports `success: true` and `needReboot: false` (`note`: `All settings verified.`).
+4. If a run after a restart still reports `needReboot: true`, its output shows why: `OK: <name> := <value>` or
+   `OK: Removed ...` for a registry change, and `WARN:` for a locked `C:\DedicatedDump.sys` or a page file that is not
+   active or too small. A page-file setting change prints no line of its own. A page file that stays inactive or too
+   small is reported on every run.
+
+Re-runs change only what differs: matching values are reported as `OK: <name> == <value>` and not written again.
+Every run with bit `0x01` or `0x02` set downloads the ISO again.
+
+### Limitations
+
+- A run without `-task` does not check the drivers or the `QEMU-GA` service.
+- Installer exit codes `1641` and `3010` are accepted as success and do not set `needReboot`.
+- Only `amd64` driver builds are looked for. The ISO is the current `latest-virtio` build, and the script checks no
+  checksum of it.
+- Values are compared by data only, so a value whose data already matches keeps its existing registry type.
+- Preflight never applies these settings. It only checks them with `validate-crash-settings.ps1` and stops when they
+  do not match `crash-control.json`, so run this script (and restart Windows when it asks) before arming a test.
+
+---
+
+## `validate-crash-settings.ps1`
+
+**Purpose**: Before a test is armed, check without changing anything that the live crash-dump settings match
+`crash-control.json`. It never writes the registry, CIM or page file, never reboots, and never downloads, stages,
+installs or runs any program.
+
+**Called by**: `preflight-rhov.sh`, which uploads the script and `crash-control.json` to `C:\Windows\Temp\` and runs it
+with `-dataFile C:\Windows\Temp\crash-control.json`. `BSOD_DET__VALIDATE__CRASH_SETTINGS` (the file must be named
+`validate-crash-settings.ps1`) and `BSOD_DET__CRASH_CONTROL__FILE` override the two host paths.
+
+**Parameters**:
+- `-dumpType <name>`: a key of `crashDumpTypes` in `crash-control.json`; defaults to `recommended.crashDumpType`.
+  An unknown name prints `{ "ok": false, "error": ..., "script": "validate-crash-settings.ps1" }` and exits with
+  status 2.
+- `-dataFile <path>`: path to `crash-control.json`; required when the script is copied outside the repository layout.
+  A missing data file stops the script with a PowerShell error and no JSON.
+
+**What it checks** under `registryPath`:
+- every value in `recommended.values`, with `CrashDumpEnabled` taken from the selected dump type: present, of the
+  registry type `configure--OS.ps1` writes (strings `ExpandString`, numbers `DWord`) and equal after environment
+  variable expansion;
+- `DedicatedDumpFile` and every name in `recommended.absentValues` absent (a `DedicatedDumpFile` still listed in
+  `recommended.values` is validated as must-be-absent, with a warning on stderr);
+- the page file: adequate only for a `C:` entry in `PagingFiles` whose initial and maximum sizes are both at least
+  guest RAM + 257 MB (`requiredMB`). System-managed, missing, smaller or other-drive entries, or an unreadable RAM
+  size, are not adequate. `pageFile.notes` is descriptive and not read.
+
+A mismatch is reported in the JSON, not through the exit status. Preflight accepts exactly one JSON document with
+`script` `validate-crash-settings.ps1`, `action` `validated`, `ok`, `matchesRecommended` and `pageFile.adequate` true
+and `current.AutoReboot` 0.
+
+Values in `crash-control.json`, compared with what `configure--OS.ps1` writes:
+
+| Value                     | `crash-control.json`                          | `configure--OS.ps1`                       |
+|---------------------------|-----------------------------------------------|-------------------------------------------|
+| `CrashDumpEnabled`        | `7` (`automatic`)                             | `7`                                       |
+| `AutoReboot`              | `0`                                           | `0`                                       |
+| `AlwaysKeepMemoryDump`    | `1`                                           | `1`                                       |
+| `Overwrite`               | `1`                                           | `1`                                       |
+| `LogEvent`                | `1`                                           | `1`                                       |
+| `DumpFile`                | `%SystemRoot%\MEMORY.DMP`                     | `%SystemRoot%\MEMORY.DMP`                 |
+| `DedicatedDumpFile`       | Must be absent                                | Removed, file deleted                     |
+| Page file                 | `C:` entry of at least RAM + 257 MiB          | `pagefile.sys` of at least RAM + 257 MiB  |
+
+**Output JSON** (abridged):
+```
+{
+  "ok": true,
+  "action": "validated",
+  "script": "validate-crash-settings.ps1",
+  "requestedDumpType": "automatic",
+  "desired": { "CrashDumpEnabled": 7, ... },
+  "current": { "CrashDumpEnabled": 7, "AutoReboot": 0, ... },
+  "mismatches": [],
+  "matchesRecommended": true,
+  "pageFile": { "configured": "...", "adequate": true, "requiredMB": 16641 }
+}
 ```
 
-### Apply mode
+The script needs PowerShell on Windows; the offline test suite checks only its read-only contract (no download,
+staging, registry-write or reboot code) and runs preflight against stubbed validator output.
 
-1. Reads and parses the configuration and validates the selected dump-type name.
-2. Builds the desired registry values from `recommended.values`, replacing `CrashDumpEnabled` with the selected type's numeric value.
-3. Requires an Administrator token; otherwise emits failure JSON and exits with code 3.
-4. Sets `rebootRequired` according to whether the current `CrashDumpEnabled` differs from the selected value before writing.
-5. Creates the configured registry path if needed.
-6. Removes any existing `DedicatedDumpFile` value, then writes all desired values. Strings use ExpandString and numeric values use DWORD. **If the recommendation includes `DedicatedDumpFile`, the write loop recreates it.** Keep the recommendation aligned with the golden-image policy if the post-reboot checks must pass.
-7. If `C:\Temp\nmf\notmyfaultc64.exe` is missing, attempts to download the Sysinternals NotMyFault archive using TLS 1.2, extract it, delete the archive, and unblock the executable. Errors in this staging block are swallowed by design. The script does not execute NotMyFault or trigger a crash.
-8. Reads the desired registry values back, compares them, reports pagefile configuration, and emits JSON.
+---
 
-### Verify-only mode
+## Guest-agent communication
 
-- Still requires the configuration and validates the dump-type name.
-- Does not perform the Administrator check used by apply mode.
-- Does not modify registry settings or stage NotMyFault.
-- Sets `action` to `verified`, `applied` to `null`, and `rebootRequired` to `false`.
-- Compares the live values against the selected desired configuration. Environment variables are expanded on both sides before comparison; missing values do not match.
+How `preflight-rhov.sh` runs `validate-crash-settings.ps1` (every preflight guest call goes through the bridge; the
+[watch-fixture sequence](../../../test/bsod_fixture/README.md#sequence) shows this step within a whole run):
 
-### Pagefile reporting and reboot behavior
+```
+host: bridge--host-guest.py psfile validate-crash-settings.ps1 --companion crash-control.json C:\Windows\Temp\crash-control.json -- -dataFile C:\Windows\Temp\crash-control.json
+  ↓
+oc exec virt-launcher-<vm>-<hash> -c compute
+  ↓
+virsh qemu-agent-command <ns>_<vm> '<QMP JSON>'
+  ↓
+qemu-guest-agent (Windows service)
+  ↓
+powershell.exe -NoProfile -File C:\Windows\Temp\validate-crash-settings.ps1 -dataFile C:\Windows\Temp\crash-control.json
+  ↓
+stdout/stderr captured → returned to host
+```
 
-The script reads pagefile registry entries from the configured location and joins them with `; ` for reporting. For entries containing at least two numeric size fields, it keeps the last parsed maximum size. `pageFile.adequate` is true only when that maximum is greater than zero.
+The bridge adds no execution-policy override, so the guest's configured PowerShell execution policy applies: it must
+let the uploaded validator run. A policy that blocks it stops preflight, with PowerShell's refusal on the line before
+`guest crash-setting validation failed (passive run: the guest execution policy applies, nothing is bypassed; a refusal shows above)`, and there is no retry and
+no other path that bypasses the policy.
 
-**This is not the golden-image size check.** It does not compare pagefile capacity to RAM plus 257 MB, check active kernel allocation, resize the pagefile, or verify free disk space. It does not reboot. `rebootRequired` tracks a change to `CrashDumpEnabled` in apply mode, not every change that could require a reboot; verify-only mode does not infer whether an earlier reboot is pending.
+Scripts run this way run as `NT AUTHORITY\SYSTEM`: full Windows privilege, no interactive input.
 
-### JSON output and errors
+## Related
 
-The normal output is one JSON object with:
-
-| Field | Meaning |
-|---|---|
-| `ok` | `true` when execution reaches the normal output block; not proof that settings match or a dump can be written. |
-| `action` | `applied` or `verified`. |
-| `requestedDumpType` | The selected configuration key. |
-| `applied` | Desired values written in apply mode; `null` in verify-only mode. |
-| `current` | Live registry values for the desired keys. |
-| `matchesRecommended` | Whether all desired keys match, including the selected dump-type override. |
-| `rebootRequired` | Whether apply mode detected a different `CrashDumpEnabled` before writing. |
-| `pageFile.configured` | Configured pagefile entries joined by `; `, or `null`. |
-| `pageFile.adequate` | Whether the pagefile parsing rule above found a positive maximum size. |
-
-An unknown dump type emits `{ "ok": false, "error": "...", "script": "configure-dumps.ps1" }` and exits with code 2. A non-elevated apply attempt emits the same failure shape and exits with code 3. A missing configuration is a terminating error; other uncaught parsing or registry errors are not wrapped by the explicit failure-JSON helper.
-
-A settings mismatch or inadequate pagefile does not itself cause an explicit failure exit: inspect `matchesRecommended` and `pageFile.adequate`, not only `ok`. Likewise, successful normal output does not establish that the best-effort NotMyFault staging succeeded.
+- `src/data/crash-control.json`: recommended values and required absences read by `validate-crash-settings.ps1`.
+- `src/scripts/host/bridge--host-guest.py`: guest-agent bridge through which preflight makes every guest call.
+- `src/scripts/host/preflight-rhov.sh`: runs `validate-crash-settings.ps1` and validates its output.

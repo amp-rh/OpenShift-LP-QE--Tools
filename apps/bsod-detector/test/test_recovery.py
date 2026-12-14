@@ -16,6 +16,34 @@ import zlib
 
 hostDir = Path(__file__).resolve().parents[1] / 'src/scripts/host'
 recovery = hostDir / 'extract--guest-os--crash-info.sh'
+dfltImg = 'quay.io/kubevirt/libguestfs-tools:20261112_5c3989e66e'
+
+
+def WatcherDispatchCommand(watcherDir=hostDir):
+    '''
+    Return a bash script that runs the extractor exactly as bsod-watcher.sh StopVMAndRecover does: its RunTimed helper,
+    the extractor path and the bounded call are taken verbatim from the shipped watcher, with the default extraction
+    bound. The script reads scriptDir, metadataFile and pipelineLog from $1-$3.
+    '''
+    watcher = (watcherDir / 'bsod-watcher.sh').read_text()
+    lines = {
+        'runTimed': r'^(function RunTimed \(\) \{ .* \})$',
+        'recoveryBin': r'^ *typeset recoveryBin="(\$\{scriptDir\}/extract--guest-os--crash-info\.sh)"$',
+        'dispatch': r'^ *(RunTimed "\$\{cfgArr\[recoveryTimeout\]\}" "\$\{recoveryBin\}"'
+                    r' --metadata "\$\{metadataFile\}" >>"\$\{pipelineLog\}" 2>&1) \|\|$',
+        'recoveryTimeout': r'^ *\[recoveryTimeout\]="\$\{BSOD_DET__TIMEOUT__RECOVERY:-([1-9][0-9]*)\}"',
+    }
+    found = {}
+    for (name, pattern) in lines.items():
+        matches = re.findall(pattern, watcher, re.MULTILINE)
+        if len(matches) != 1:
+            raise AssertionError(f'bsod-watcher.sh: expected one {name} line of its extractor call, found {len(matches)}')
+        found[name] = matches[0]
+    return ('set -euxo pipefail; shopt -s inherit_errexit\n'
+            'typeset scriptDir="${1}" metadataFile="${2}" pipelineLog="${3}"\n'
+            f'typeset -A cfgArr=([recoveryTimeout]={found["recoveryTimeout"]})\n'
+            f'{found["runTimed"]}\n'
+            f'typeset recoveryBin="{found["recoveryBin"]}"\n' + found['dispatch'] + '\n')
 
 mockOC = r'''
 import json, os, signal, subprocess, sys, time
@@ -34,6 +62,8 @@ if args[:1] == ['-n']:
         args = [args[2], '-n', namespace, *args[3:]]
 with (root / 'calls.jsonl').open('a') as calls:
     calls.write(json.dumps(args) + '\n')
+with (root / 'lifecycle.jsonl').open('a') as events:
+    events.write(json.dumps(['oc', *args]) + '\n')
 scenario = os.environ.get('SCENARIO', '')
 if args[0] == 'get':
     if args[1] == 'vm':
@@ -64,38 +94,12 @@ if args[0] == 'get':
             sys.exit(17)
         else:
             print('{"status":{"printableStatus":"Stopped"}}')
-    elif args[1] == 'pod':
-        print('Running')
+    elif any(arg.lower().startswith('pod/') for arg in args):
+        podArg = next(a for a in args if a.lower().startswith('pod/'))
+        if (root / 'helper-pod').exists():
+            print('pod/' + podArg.split('/', 1)[1])
     else:
         sys.exit(91)
-elif args[0] == 'create':
-    template = sys.stdin.read()
-    (root / 'pod-template.yaml').write_text(template)
-    if scenario == 'generator-error':
-        print('mock generator failure', file=sys.stderr)
-        sys.exit(31)
-    if scenario == 'generator-malformed':
-        print('{')
-        sys.exit(0)
-    result = subprocess.run([os.environ['REAL_OC'], *args], input=template, text=True, capture_output=True)
-    sys.stdout.write(result.stdout)
-    sys.stderr.write(result.stderr)
-    if scenario == 'generator-partial-error':
-        print('mock generator failure after valid stdout', file=sys.stderr)
-        sys.exit(31)
-    sys.exit(result.returncode)
-elif args[0] == 'apply':
-    payload = sys.stdin.read()
-    if not payload.strip():
-        print('mock apply: no objects passed', file=sys.stderr)
-        sys.exit(1)
-    json.loads(payload)
-    (root / 'pod.json').write_text(payload)
-    (root / 'helper-pod').touch()
-    if scenario == 'apply-error':
-        sys.exit(18)
-    if scenario in ('helper-absent', 'helper-absent-client48'):
-        (root / 'helper-pod').unlink()
 elif args[0] == 'wait':
     if '--for=delete' in args:
         if scenario == 'helper-absent-client48':
@@ -112,13 +116,41 @@ elif args[0] == 'wait':
             print('mock helper pod still exists', file=sys.stderr)
             sys.exit(29)
         sys.exit(0)
+    if '--for=create' in args:
+        # kubectl polls until the named Pod exists or the timeout ends. Test
+        # speed shortcut: fail at once when virtctl exited without creating
+        # it, instead of waiting out the real 60s timeout.
+        deadline = time.monotonic() + 5
+        while not (root / 'helper-pod').exists():
+            if (scenario == 'create-timeout' or time.monotonic() > deadline
+                    or (root / 'virtctl-exited').exists()):
+                print('error: timed out waiting for the condition',
+                      file=sys.stderr)
+                sys.exit(1)
+            time.sleep(0.05)
+        sys.exit(0)
+    if not (root / 'helper-pod').exists():
+        print('Error from server (NotFound): mock helper pod', file=sys.stderr)
+        sys.exit(1)
+    if scenario in ('virtctl-attach-error', 'virtctl-foreign-race'):
+        (root / 'ready-waited').touch()
+        while not (root / 'virtctl-exited').exists():
+            time.sleep(0.05)
+        time.sleep(0.2)
+    if scenario == 'signal-group':
+        os.killpg(0, signal.SIGTERM)
+        time.sleep(1)
     if scenario in ('signal', 'signal-int'):
         os.kill(os.getppid(), signal.SIGINT if scenario == 'signal-int' else signal.SIGTERM)
         time.sleep(0.1)
-    if scenario == 'wait-error':
+    if scenario in ('wait-error', 'virtctl-pending'):
         print('mock startup timeout', file=sys.stderr)
         sys.exit(19)
 elif args[0] == 'exec':
+    if not (root / 'helper-pod').exists():
+        print('mock helper pod not found', file=sys.stderr)
+        sys.exit(96)
+    (root / 'exec-started').touch()
     command = args[args.index('--') + 1:]
     if command[0] == 'guestfish':
         if scenario == 'exec-error':
@@ -178,6 +210,9 @@ elif args[0] == 'cp':
         sys.exit(24)
     dest.write_bytes(b'' if scenario == 'empty-copy' else src.read_bytes())
 elif args[0] == 'delete':
+    if os.environ.get('MOCK_DELETE_STATUS'):
+        print('mock delete failure', file=sys.stderr)
+        sys.exit(int(os.environ['MOCK_DELETE_STATUS']))
     if scenario == 'transient-delete' and not (root / 'cleanup-attempted').exists():
         (root / 'cleanup-attempted').touch()
         print('mock transient deletion failure', file=sys.stderr)
@@ -196,6 +231,78 @@ elif args[0] == 'delete':
     (root / 'helper-pod').unlink(missing_ok=True)
 else:
     sys.exit(93)
+'''
+
+
+mockVirtctl = r'''
+import json, os, signal, stat, sys, time
+from pathlib import Path
+signal.alarm(30)
+root = Path(os.environ['MOCK_ROOT'])
+args = sys.argv[1:]
+scenario = os.environ.get('SCENARIO', '')
+pod = root / 'helper-pod'
+
+
+def Log(event):
+    with (root / 'lifecycle.jsonl').open('a') as events:
+        events.write(json.dumps(['virtctl', event]) + '\n')
+
+
+def OnTerm(signum, frame):
+    Log('sigterm')
+    Log('removePod')
+    Log({'exit': 1})
+    (root / 'virtctl-exited').touch()
+    os._exit(1)
+
+
+Log({'argv': args, 'pid': os.getpid(),
+     'stdinFIFO': stat.S_ISFIFO(os.fstat(0).st_mode)})
+print('Use image: ' + args[args.index('--image') + 1], flush=True)
+status = 0
+if scenario == 'virtctl-error':
+    print('mock PVC is used by another pod', file=sys.stderr)
+    status = 41
+elif scenario == 'create-timeout':
+    # A virtctl that never creates its Pod. Test speed shortcut: it ends on
+    # stdin EOF, whereas upstream reads stdin only after it attaches.
+    while os.read(0, 1024):
+        pass
+    Log('eof')
+else:
+    pod.write_text('foreign' if scenario == 'virtctl-foreign-race' else '')
+    Log('created')
+    signal.signal(signal.SIGTERM, OnTerm)
+    if scenario in ('virtctl-attach-error', 'virtctl-foreign-race'):
+        while not (root / 'ready-waited').exists():
+            time.sleep(0.05)
+        status = 42 if scenario == 'virtctl-attach-error' else 1
+    elif scenario == 'virtctl-pending':
+        while pod.exists():
+            time.sleep(0.05)
+        print('mock pod is not in running state', file=sys.stderr)
+        status = 44
+    elif scenario == 'virtctl-drop':
+        while not (root / 'exec-started').exists():
+            time.sleep(0.05)
+    else:
+        # virtctl attaches only after it observes the Pod Running.
+        time.sleep(float(os.environ.get('VIRTCTL_ATTACH_DELAY', '0')))
+        if not pod.exists():
+            print('mock helper pod not found', file=sys.stderr)
+            status = 46
+        else:
+            while os.read(0, 1024):
+                pass
+            Log('eof')
+            status = int(os.environ.get('VIRTCTL_EOF_STATUS', '0'))
+    if scenario != 'virtctl-foreign-race':
+        # Deferred non-blocking delete: the Pod can linger while terminating.
+        Log('removePod')
+Log({'exit': status})
+(root / 'virtctl-exited').touch()
+sys.exit(status)
 '''
 
 
@@ -246,6 +353,9 @@ class RecoveryTests(unittest.TestCase):
         mock = self.bin / 'oc'
         mock.write_text(f'#!{sys.executable}\n' + mockOC)
         mock.chmod(0o755)
+        virtctl = self.bin / 'virtctl'
+        virtctl.write_text(f'#!{sys.executable}\n' + mockVirtctl)
+        virtctl.chmod(0o755)
         helperBin = self.root / 'helper-bin'
         helperBin.mkdir()
         (self.root / 'helper-fs').mkdir()
@@ -286,7 +396,6 @@ class RecoveryTests(unittest.TestCase):
         (self.out / 'vm-memory.elf').write_bytes(memory)
         self.env = dict(os.environ, PATH=f'{self.bin}:{os.environ["PATH"]}',
                         MOCK_ROOT=str(self.root),
-                        REAL_OC=shutil.which('oc'),
                         BSOD_DET__GUEST_FS__CTR_IMG='registry.test/guestfs:fixture')
 
     def RunRecovery(self, scenario='', *args, script=recovery, cwd=None):
@@ -298,6 +407,15 @@ class RecoveryTests(unittest.TestCase):
         path = self.root / 'calls.jsonl'
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
+    def Lifecycle(self):
+        path = self.root / 'lifecycle.jsonl'
+        return ([json.loads(line) for line in path.read_text().splitlines()]
+                if path.exists() else [])
+
+    def VirtctlArgv(self):
+        return [event[1]['argv'] for event in self.Lifecycle()
+                if event[0] == 'virtctl' and 'argv' in event[1]]
+
     def AssertDeleted(self, waitCount=None, count=None):
         deletes = [call for call in self.Calls() if call[0] == 'delete']
         if count is None:
@@ -305,130 +423,41 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(len(deletes), count)
         for call in deletes:
             self.assertEqual(call[1:3], ['-n', self.metadata['namespace']])
-            self.assertRegex(call[3], r'^pod/guest-fs--ntfs--[0-9]+-[0-9]+$')
+            self.assertEqual(call[3], 'pod/libguestfs-tools-'
+                             + self.metadata['guestPvc'])
             self.assertEqual(call[4:], ['--ignore-not-found', '--timeout=60s', '--wait=true'])
         waits = [call for call in self.Calls() if call[0] == 'wait' and '--for=delete' in call]
         self.assertEqual(len(waits), 0 if waitCount is None else waitCount)
         for call in waits:
             self.assertEqual(call[1:4], deletes[0][1:4])
             self.assertEqual(call[4:], ['--for=delete', '--timeout=60s'])
-        self.assertFalse(any(call[:2] == ['get', 'pod'] for call in self.Calls()))
 
-    def test_pod_template_rendering_is_repeatable_and_literal(self):
-        source = recovery.read_text()
-        start = source.index('{\n    oc create -f - --dry-run=client')
-        end = source.index('\nocEOF\n', start) + len('\nocEOF\n')
-        renderer = source[start:end].replace('| oc apply -f -', '| cat')
-        self.assertIn("0<<'ocEOF'", renderer)
-        self.assertNotIn('yq', renderer)
-        self.assertIn('--arg ctrName "${helperPodCtr}"', renderer)
-        self.assertIn('--arg ctrImg "${BSOD_DET__GUEST_FS__CTR_IMG:-quay.io/konveyor/oadp-vmfr-access:latest}"', renderer)
-        self.assertNotIn('guestfsImage', source)
-        self.assertNotIn('BSOD_DET__GUESTFS__NTFS_IMAGE', source)
-        self.assertIn('helperPod="guest-fs--ntfs--$(date -u +\'%s\')-$$"', source)
-        values = {'helperPod': 'guest-fs--ntfs--123-456', 'ns': 'fixture-ns', 'helperPodCtr': 'fixture-guestfs',
-                  'BSOD_DET__GUEST_FS__CTR_IMG': 'registry.test/guestfs:fixture', 'guestPVC': 'rootdisk'}
-        for unusual in (False, True):
-            with self.subTest(unusual=unusual):
-                if unusual:
-                    values = {key: f'{key}: "quote"\n$(touch injected) `touch injected` \\ end'
-                              for key in values}
-                results = [subprocess.run(['bash', '-euc', 'set -o pipefail\n' + renderer],
-                                          cwd=self.root, env=dict(self.env, **values, PATH=os.environ['PATH']),
-                                          text=True, capture_output=True, timeout=10) for unused in range(2)]
-                for result in results:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(results[0].stdout, results[1].stdout)
-                pod = json.loads(results[0].stdout)
-                self.assertEqual(pod['metadata']['name'], values['helperPod'])
-                self.assertEqual(pod['metadata']['namespace'], values['ns'])
-                self.assertEqual(pod['spec']['containers'][0]['name'], values['helperPodCtr'])
-                self.assertEqual(pod['spec']['containers'][0]['image'], values['BSOD_DET__GUEST_FS__CTR_IMG'])
-                self.assertEqual(pod['spec']['volumes'][0]['persistentVolumeClaim']['claimName'], values['guestPVC'])
-                annotation = json.loads(pod['metadata']['annotations']['kubectl.kubernetes.io/last-applied-configuration'])
-                self.assertEqual(annotation['metadata']['name'], 'guest-fs--ntfs')
-                self.assertEqual(annotation['spec']['containers'][0]['name'], '')
-                self.assertEqual(annotation['spec']['containers'][0]['image'], '')
-                self.assertNotIn('creationTimestamp', pod['metadata'])
-                self.assertNotIn('status', pod)
-                self.assertFalse((self.root / 'injected').exists())
-        for broken in (renderer.replace('apiVersion: v1', 'apiVersion: ['),
-                       renderer.replace('.metadata|=(', '.metadata|=(]')):
-            result = subprocess.run(['bash', '-euc', 'set -o pipefail\n' + broken],
-                                    cwd=self.root, env=dict(self.env, **values, PATH=os.environ['PATH']),
-                                    text=True, capture_output=True, timeout=10)
-            self.assertNotEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, '')
-            self.assertTrue(result.stderr)
-
-    def test_grouped_marshalling_preserves_generated_and_custom_annotations(self):
-        source = recovery.read_text()
-        start = source.index('{\n    oc create -f - --dry-run=client')
-        end = source.index('\nocEOF\n', start) + len('\nocEOF\n')
-        renderer = source[start:end].replace('| oc apply -f -', '| cat')
-        template = renderer.split("} 0<<'ocEOF' | cat\n", 1)[1].rsplit('ocEOF\n', 1)[0]
-        self.assertNotIn('annotations:', template)
-        sentinel = 'literal "quote" $(touch injected) `touch injected`'
-        annotatedTemplate = template.replace('metadata:\n', 'metadata:\n  annotations:\n    test.example/sentinel: ' + json.dumps(sentinel) + '\n', 1)
-        annotatedRenderer = renderer.replace(template, annotatedTemplate)
-        generated = subprocess.run([self.env['REAL_OC'], 'create', '-f', '-', '--dry-run=client',
-                                    '-o', 'json', '--save-config'], input=annotatedTemplate,
-                                   text=True, capture_output=True, timeout=10)
-        self.assertEqual(generated.returncode, 0, generated.stderr)
-        expected = json.loads(generated.stdout)
-        originalAnnotations = expected['metadata']['annotations'].copy()
-        self.assertEqual(originalAnnotations['test.example/sentinel'], sentinel)
-        self.assertIn('kubectl.kubernetes.io/last-applied-configuration', originalAnnotations)
-        values = {'helperPod': 'guest-fs--ntfs--123-456', 'ns': 'fixture-ns', 'helperPodCtr': 'fixture-guestfs',
-                  'BSOD_DET__GUEST_FS__CTR_IMG': 'registry.test/guestfs:fixture', 'guestPVC': 'rootdisk'}
-        result = subprocess.run(['bash', '-euc', 'set -o pipefail\n' + annotatedRenderer],
-                                cwd=self.root, env=dict(self.env, **values, PATH=os.environ['PATH']),
-                                text=True, capture_output=True, timeout=10)
+    def test_Extractor_ContainerNameMatchesHelperCalls(self):
+        self.assertIn("helperPodCtr='libguestfs'", recovery.read_text())
+        result = self.RunRecovery()
         self.assertEqual(result.returncode, 0, result.stderr)
-        actual = json.loads(result.stdout)
-        expected['metadata']['name'] = values['helperPod']
-        expected['metadata']['namespace'] = values['ns']
-        expected['spec']['containers'][0]['name'] = values['helperPodCtr']
-        expected['spec']['containers'][0]['image'] = values['BSOD_DET__GUEST_FS__CTR_IMG']
-        expected['spec']['volumes'][0]['persistentVolumeClaim']['claimName'] = values['guestPVC']
-        self.assertEqual(actual, expected)
-        self.assertEqual(actual['metadata']['annotations'], originalAnnotations)
-        self.assertFalse((self.root / 'injected').exists())
-
-    def test_container_name_matches_executable_helper_calls(self):
-        source = recovery.read_text()
-        altered = source.replace("helperPodCtr='libguestfs'", "helperPodCtr='fixture-guestfs'")
-        self.assertNotEqual(source, altered)
-        script = self.root / recovery.name
-        script.write_text(altered)
-        script.chmod(0o755)
-        (self.root / 'reliability.py').symlink_to(hostDir / 'reliability.py')
-        result = self.RunRecovery(script=script)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        pod = json.loads((self.root / 'pod.json').read_text())
-        self.assertEqual(pod['spec']['containers'][0]['name'], 'fixture-guestfs')
         calls = [call for call in self.Calls() if call[0] in ('exec', 'cp')]
         self.assertTrue(calls)
         for call in calls:
-            self.assertEqual(call[call.index('-c') + 1], pod['spec']['containers'][0]['name'])
+            self.assertEqual(call[call.index('-c') + 1], 'libguestfs')
         self.AssertDeleted()
 
-    def test_image_environment_is_marshaled_literally_in_executable(self):
+    def test_Extractor_PassesImageEnvironmentLiterally(self):
         image = 'registry.test/guestfs:"quote"\n$(touch injected) `touch injected` \\ end'
         self.env['BSOD_DET__GUEST_FS__CTR_IMG'] = image
         self.env['BSOD_DET__GUESTFS__NTFS_IMAGE'] = 'registry.test/legacy:ignored'
         result = self.RunRecovery(cwd=self.root)
         self.assertEqual(result.returncode, 0, result.stderr)
-        pod = json.loads((self.root / 'pod.json').read_text())
-        self.assertEqual(pod['spec']['containers'][0]['image'], image)
-        self.assertRegex(pod['metadata']['name'], r'^guest-fs--ntfs--[0-9]+-[0-9]+$')
+        self.assertEqual(self.VirtctlArgv(), [[
+            '-n', 'fixture-ns', 'guestfs', '--vm', 'fixture-vm',
+            '--image', image, 'rootdisk']])
         self.assertFalse((self.root / 'injected').exists())
         self.AssertDeleted()
 
-    def test_unset_or_empty_image_environment_defaults_without_legacy_override(self):
+    def test_Extractor_UnsetOrEmptyImageUsesDefaultWithoutLegacyOverride(self):
         for value, legacy in ((None, False), ('', False), (None, True), ('', True)):
             with self.subTest(value=value, legacy=legacy):
-                case = RecoveryTests('test_success_contract')
+                case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 del case.env['BSOD_DET__GUEST_FS__CTR_IMG']
@@ -439,122 +468,20 @@ class RecoveryTests(unittest.TestCase):
                     case.env['BSOD_DET__GUESTFS__NTFS_IMAGE'] = 'registry.test/legacy:ignored'
                 result = case.RunRecovery()
                 self.assertEqual(result.returncode, 0, result.stderr)
-                pod = json.loads((case.root / 'pod.json').read_text())
-                self.assertEqual(pod['spec']['containers'][0]['image'],
-                                 'quay.io/konveyor/oadp-vmfr-access:latest')
+                argv, = case.VirtctlArgv()
+                self.assertEqual(argv[argv.index('--image') + 1], dfltImg)
                 self.assertTrue(any(call[0] == 'exec' for call in case.Calls()))
                 self.assertTrue((case.out / 'extraction-summary.json').exists())
                 case.AssertDeleted()
 
-    def test_pod_generator_and_marshaler_fail_before_resource_apply(self):
-        for scenario in ('generator-error', 'generator-malformed', 'marshaler-error'):
-            with self.subTest(scenario=scenario):
-                case = RecoveryTests('test_success_contract')
-                case.setUp()
-                self.addCleanup(case.doCleanups)
-                if scenario == 'marshaler-error':
-                    jq = case.bin / 'jq'
-                    jq.write_text('#!/usr/bin/env bash\n'
-                                  'if [ "$1" = -c ]; then printf "mock marshaler failure\\n" 1>&2; exit 32; fi\n'
-                                  f'exec {shutil.which("jq")} "$@"\n')
-                    jq.chmod(0o755)
-                result = case.RunRecovery(scenario)
-                self.assertNotEqual(result.returncode, 0, result.stderr)
-                self.assertFalse((case.root / 'pod.json').exists())
-                self.assertFalse((case.root / 'helper-pod').exists())
-                self.assertFalse(any(call[0] in ('exec', 'cp') for call in case.Calls()))
-                self.assertFalse((case.out / 'extraction-summary.json').exists())
-                self.assertIn('mock apply: no objects passed', result.stderr)
-                self.assertIn({'generator-error': 'mock generator failure',
-                               'generator-malformed': 'parse error',
-                               'marshaler-error': 'mock marshaler failure'}[scenario], result.stderr)
-                case.AssertDeleted()
-
-    def test_pod_generator_uses_quoted_static_template(self):
-        result = self.RunRecovery()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        creates = [call for call in self.Calls() if call[0] == 'create']
-        self.assertEqual(creates, [['create', '-f', '-', '--dry-run=client', '-o', 'json', '--save-config']])
-        template = (self.root / 'pod-template.yaml').read_text()
-        fixture = Path(__file__).parent / 'fixtures/guestfs-pod-template.yaml'
-        override = fixture.with_name('guestfs-resource-override.yaml').read_text()
-        expectedTemplate = re.sub(r'^      resources:\n(?:        .*\n)+',
-                                  ''.join('      ' + line for line in override.splitlines(True)),
-                                  fixture.read_text(), count=1, flags=re.MULTILINE)
-        expectedTemplate = expectedTemplate.replace('    - name: libguestfs\n', "    - name: ''\n", 1)
-        self.assertEqual(template, expectedTemplate)
-        self.assertIn('name: guest-fs--ntfs', template)
-        self.assertIn("namespace: ''", template)
-        self.assertIn("claimName: ''", template)
-        self.assertIn("image: ''", template)
-        self.assertIn("    - name: ''", template)
-        self.assertNotIn(self.env['BSOD_DET__GUEST_FS__CTR_IMG'], template)
-        pod = json.loads((self.root / 'pod.json').read_text())
-        self.assertNotIn('annotations:', fixture.read_text())
-        self.assertNotIn('annotations:', template)
-        parsed = subprocess.run([self.env['REAL_OC'], 'create', '-f', '-',
-                                 '--dry-run=client', '-o', 'json'], input=template,
-                                text=True, capture_output=True, timeout=10)
-        self.assertEqual(parsed.returncode, 0, parsed.stderr)
-        self.assertNotIn('annotations', json.loads(parsed.stdout)['metadata'])
-        generated = subprocess.run([self.env['REAL_OC'], 'create', '-f', '-',
-                                    '--dry-run=client', '-o', 'json', '--save-config'], input=template,
-                                   text=True, capture_output=True, timeout=10)
-        self.assertEqual(generated.returncode, 0, generated.stderr)
-        expected = json.loads(generated.stdout)
-        resourceBudget = {
-            'requests': {'memory': '512Mi', 'cpu': '500m', 'devices.kubevirt.io/kvm': '1'},
-            'limits': {'memory': '2Gi', 'cpu': '2000m', 'devices.kubevirt.io/kvm': '1'},
-        }
-        self.assertEqual(pod['metadata']['annotations'], expected['metadata']['annotations'])
-        annotation = json.loads(expected['metadata']['annotations']['kubectl.kubernetes.io/last-applied-configuration'])
-        self.assertEqual(annotation['metadata']['name'], 'guest-fs--ntfs')
-        self.assertEqual(annotation['spec']['containers'][0]['name'], '')
-        self.assertEqual(annotation['spec']['containers'][0]['image'], '')
-        self.assertEqual(expected['spec']['containers'][0]['resources'], resourceBudget)
-        expected['metadata']['name'] = pod['metadata']['name']
-        expected['metadata']['namespace'] = self.metadata['namespace']
-        expected['spec']['containers'][0]['name'] = 'libguestfs'
-        expected['spec']['containers'][0]['image'] = self.env['BSOD_DET__GUEST_FS__CTR_IMG']
-        expected['spec']['volumes'][0]['persistentVolumeClaim']['claimName'] = self.metadata['guestPvc']
-        self.assertEqual(pod, expected)
-        self.assertEqual(pod['metadata']['labels'], {'app': 'bsod--guest-fs--extraction'})
-        spec = pod['spec']
-        self.assertNotIn('nodeSelector', spec)
-        self.assertNotIn('fsGroup', spec['securityContext'])
-        container = spec['containers'][0]
-        self.assertEqual(container['resources'], resourceBudget)
-        self.assertIn({'name': 'LIBGUESTFS_BACKEND_SETTINGS', 'value': 'force_kvm'}, container['env'])
-        self.assertEqual(container['volumeDevices'], [{'name': 'vm-disk', 'devicePath': '/dev/vda'}])
-        self.assertEqual(container['volumeMounts'], [
-            {'name': 'guest-fs--tmp', 'mountPath': '/tmp/guestfs'},
-            {'name': 'guest-fs--home', 'mountPath': '/home/guestfs'},
-        ])
-
-    def test_partial_generator_failure_stops_after_apply_and_cleans(self):
-        result = self.RunRecovery('generator-partial-error')
-        self.assertEqual(result.returncode, 31, result.stderr)
-        self.assertTrue((self.root / 'pod.json').exists())
-        self.assertFalse((self.root / 'helper-pod').exists())
-        self.assertFalse(any(call[0] in ('exec', 'cp') for call in self.Calls()))
-        self.assertFalse((self.out / 'extraction-summary.json').exists())
-        self.AssertDeleted()
-
-    def test_success_contract(self):
+    def test_Extractor_SuccessFollowsRecoveryContract(self):
         result = self.RunRecovery()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.AssertDeleted()
         self.assertFalse(list(self.root.glob('bsod-evtx-*')))
-        pod = json.loads((self.root / 'pod.json').read_text())
-        spec = pod['spec']
-        self.assertFalse(spec['automountServiceAccountToken'])
-        self.assertTrue(spec['volumes'][0]['persistentVolumeClaim']['readOnly'])
-        self.assertTrue(spec['securityContext']['runAsNonRoot'])
-        container = spec['containers'][0]
-        self.assertEqual(container['image'], self.env['BSOD_DET__GUEST_FS__CTR_IMG'])
-        self.assertFalse(container['securityContext']['allowPrivilegeEscalation'])
-        self.assertEqual(container['command'], ['/bin/bash', '-c'])
-        self.assertEqual(container['args'], ['exec tail -f /dev/null'])
+        argv, = self.VirtctlArgv()
+        self.assertEqual(argv[argv.index('--image') + 1],
+                         self.env['BSOD_DET__GUEST_FS__CTR_IMG'])
         batches = [call for call in self.Calls() if 'mount-ro' in call]
         self.assertEqual(len(batches), 2)
         self.assertTrue(all('--ro' in call for call in batches))
@@ -571,13 +498,13 @@ class RecoveryTests(unittest.TestCase):
                                text=True, capture_output=True, timeout=5)
         self.assertEqual(check.returncode, 0, check.stderr)
 
-    def test_partial_batch_keeps_system_log(self):
+    def test_Extractor_PartialBatchKeepsSystemLog(self):
         result = self.RunRecovery('partial-batch')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(list(self.out.glob('guestFS_sda3/**/*.evtx'))), 1)
         self.AssertDeleted()
 
-    def test_direct_oc_preserves_only_scoped_deadlines(self):
+    def test_Extractor_DirectOcPreservesOnlyScopedDeadlines(self):
         realTimeout = shutil.which('timeout', path=os.environ['PATH'])
         self.assertIsNotNone(realTimeout)
         timeoutMock = self.bin / 'timeout'
@@ -594,11 +521,10 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(any(arg.startswith('--request-timeout') for call in rawCalls for arg in call))
         wait, = [call for call in rawCalls if '--for=condition=Ready' in call]
         self.assertEqual(wait, ['-n', 'fixture-ns', 'wait',
-                                'pod/' + json.loads((self.root / 'pod.json').read_text())['metadata']['name'],
+                                'pod/libguestfs-tools-rootdisk',
                                 '--for=condition=Ready', '--timeout=180s'])
-        self.assertTrue(all(call[0] in ('get', 'create', 'apply', 'exec', 'cp', '-n') for call in rawCalls))
-        creates = [call for call in rawCalls if call[0] == 'create']
-        self.assertEqual(creates, [['create', '-f', '-', '--dry-run=client', '-o', 'json', '--save-config']])
+        self.assertTrue(all(call[0] in ('exec', 'cp', '-n')
+                            for call in rawCalls))
         discovery, = [call for call in rawCalls if call[:3] == ['-n', 'fixture-ns', 'exec']]
         self.assertEqual(discovery[:3], ['-n', 'fixture-ns', 'exec'])
         self.assertEqual(discovery[discovery.index('--') + 1:],
@@ -621,7 +547,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotIn('unset -n varRef', source)
         self.AssertDeleted()
 
-    def test_ready_wait_failure_prevents_helper_execution(self):
+    def test_Extractor_ReadyWaitFailurePreventsHelperExecution(self):
         result = self.RunRecovery('wait-error')
         self.assertEqual(result.returncode, 19, result.stderr)
         self.assertIn('mock startup timeout', result.stderr)
@@ -629,7 +555,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse((self.out / 'extraction-summary.json').exists())
         self.AssertDeleted()
 
-    def test_direct_failure_breadcrumbs_replace_die(self):
+    def test_Extractor_DirectFailureBreadcrumbsReplaceDie(self):
         source = recovery.read_text()
         self.assertNotRegex(source, r'\bDie\b')
         messages = re.findall(r'(?:^|\{)[ \t]*: ([\'"])(.*?)\1', source, re.MULTILINE)
@@ -642,15 +568,15 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn(('"', 'Required tool missing: ${tool}'), messages)
         self.assertIn(('"', r'Missing \`${fldChk[${k}]}\` in metadata.'), messages)
 
-    def test_relative_host_path_resolves_helpers(self):
+    def test_Extractor_RelativeHostPathResolvesHelpers(self):
         result = self.RunRecovery(script=f'./{recovery.name}', cwd=hostDir)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads((self.out / 'extraction-summary.json').read_text())['ok'])
         self.AssertDeleted()
 
-    def test_metadata_only_output_contract(self):
+    def test_Extractor_TakesOutputOnlyFromMetadata(self):
         source = recovery.read_text()
-        self.assertNotIn('--out', source[:source.index("typeset tool=")])
+        self.assertNotIn('--out', source[:source.index('typeset tool=')])
         self.assertNotIn('expectedOut', source)
         self.assertNotIn('realpath', source)
         self.assertNotIn('${outDir##*/}', source)
@@ -664,10 +590,10 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue((self.out / 'checksums.sha256').is_file())
         self.AssertDeleted()
 
-    def test_metadata_output_spelling_and_independent_run_id(self):
+    def test_Extractor_PreservesOutputSpellingAndIndependentRunId(self):
         for pathKind in ('parent-alias', 'leaf-alias', 'relative-alias', 'arbitrary-directory'):
             with self.subTest(pathKind=pathKind):
-                case = RecoveryTests('test_success_contract')
+                case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 alias = case.root / 'different alias'
@@ -701,11 +627,11 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(summaryCall[summaryCall.index('--out') + 1], providedOut)
                 case.AssertDeleted()
 
-    def test_directory_alias_existing_outputs_reach_extraction(self):
+    def test_Extractor_DirectoryAliasWithExistingOutputsReachesExtraction(self):
         for staleName in ('MEMORY.DMP', 'Minidump', 'guestFS_sda3', 'events.json',
                           'extraction-summary.json', 'checksums.sha256'):
             with self.subTest(staleName=staleName):
-                case = ArchiveRecoveryTests('test_archive_contains_only_requested_files_and_validator_remains_deferred')
+                case = ArchiveRecoveryTests('test_Extractor_ArchiveContainsOnlyRequestedFilesAndValidatorRemainsDeferred')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 alias = case.root / 'directory alias'
@@ -718,7 +644,7 @@ class RecoveryTests(unittest.TestCase):
                 result = case.RunRecovery()
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertNotIn('Pre-existing extraction artifact rejected:', result.stderr)
-                self.assertTrue(any(call[0] == 'apply' for call in case.Calls()))
+                self.assertTrue(case.VirtctlArgv())
                 self.assertEqual(len(case.ArchiveContents()), 2)
                 case.AssertDeleted()
                 self.assertTrue(stale.exists())
@@ -732,7 +658,7 @@ class RecoveryTests(unittest.TestCase):
                 self.assertFalse(summary['ok'])
                 self.assertFalse((case.out / 'extraction.log').exists())
 
-    def test_api_failure_preserves_descendant_directory_alias(self):
+    def test_Extractor_ApiFailurePreservesDescendantDirectoryAlias(self):
         external = self.root / 'external'
         external.mkdir()
         (external / 'events.json').write_text('external-stale')
@@ -744,10 +670,10 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual([call[0] for call in self.Calls()], ['get'])
         self.assertEqual((external / 'events.json').read_text(), 'external-stale')
 
-    def test_invalid_metadata_output_rejected_before_oc_or_writes(self):
+    def test_Extractor_RejectsInvalidMetadataOutputBeforeOcOrWrites(self):
         for scenario in ('missing', 'null', 'empty', 'non-string', 'file'):
             with self.subTest(scenario=scenario):
-                case = RecoveryTests('test_success_contract')
+                case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 if scenario == 'missing':
@@ -764,13 +690,13 @@ class RecoveryTests(unittest.TestCase):
                 self.assertFalse(case.Calls())
                 self.assertEqual({path.name: path.read_bytes() for path in case.out.iterdir()}, before)
 
-    def test_missing_output_directory_is_created_literally(self):
+    def test_Extractor_CreatesMissingOutputDirectoryLiterally(self):
         target = self.root / 'new output' / 'nested'
         self.metadata['outputDir'] = str(target) + '/.'
         result = self.RunRecovery()
         self.assertTrue(target.is_dir(), result.stderr)
         self.assertEqual(target.stat().st_mode & 0o777, 0o700)
-        self.assertTrue(any(call[0] == 'apply' for call in self.Calls()))
+        self.assertTrue(self.VirtctlArgv())
         copies = [call for call in self.Calls() if call[0] == 'cp']
         self.assertTrue(copies)
         self.assertTrue(all(call[2].startswith(self.metadata['outputDir'] + '/') for call in copies))
@@ -779,7 +705,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.AssertDeleted(count=2)
 
-    def test_output_creation_failure_precedes_api_and_logs(self):
+    def test_Extractor_OutputCreationFailurePrecedesApiCalls(self):
         target = self.root / 'denied output'
         self.metadata['outputDir'] = str(target)
         mock = self.bin / 'mkdir'
@@ -791,24 +717,29 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertFalse(self.Calls())
 
-    def test_stopped_target_status_allows_extraction_without_vmi_query(self):
+    def test_Extractor_StoppedTargetAllowsExtractionWithoutVmiQuery(self):
         result = self.RunRecovery()
         self.assertEqual(result.returncode, 0, result.stderr)
         reads = [call for call in self.Calls() if call[0] == 'get']
-        self.assertEqual(reads, [
-            ['get', 'vm', 'fixture-vm', '-n', 'fixture-ns', '-o', 'json'],
-        ])
+        self.assertEqual(reads[0], ['get', 'vm', 'fixture-vm',
+                                    '-n', 'fixture-ns', '-o', 'json'])
+        self.assertFalse(any('vmi' in call for call in reads))
         rawReads = [json.loads(line) for line in (self.root / 'oc-argv.jsonl').read_text().splitlines()
                     if '"get"' in line]
-        self.assertEqual(rawReads, [['-n', 'fixture-ns', 'get', 'vm/fixture-vm', '-o', 'json']])
+        podRead = ['-n', 'fixture-ns', 'get', '-o', 'name',
+                   'Pod/libguestfs-tools-rootdisk', '--ignore-not-found']
+        self.assertEqual(rawReads[0], ['-n', 'fixture-ns', 'get',
+                                       'vm/fixture-vm', '-o', 'json'])
+        self.assertEqual(rawReads[1:], [podRead])
         self.AssertDeleted()
 
-    def test_vm_status_partial_output_does_not_propagate_producer_failure(self):
+    def test_Extractor_VmStatusPartialOutputDoesNotPropagateProducerFailure(self):
         result = self.RunRecovery('vm-api-partial')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('mock VM API unavailable', result.stderr)
-        self.assertEqual([call[1] for call in self.Calls() if call[0] == 'get'], ['vm'])
-        self.assertTrue((self.root / 'pod.json').exists())
+        self.assertEqual([call[1] for call in self.Calls()
+                          if call[:2] == ['get', 'vm']], ['vm'])
+        self.assertTrue(self.VirtctlArgv())
         self.assertTrue(json.loads((self.out / 'extraction-summary.json').read_text())['ok'])
         self.AssertDeleted()
         producer = subprocess.run([str(self.bin / 'oc'), '-n', 'fixture-ns', 'get', 'vm/fixture-vm', '-o', 'json'],
@@ -817,7 +748,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(producer.returncode, 17, producer.stderr)
         self.assertEqual(json.loads(producer.stdout)['status']['printableStatus'], 'Stopped')
 
-    def test_powered_off_guard_rejects_before_helper_mutation(self):
+    def test_Extractor_PoweredOffGuardRejectsBeforeHelperMutation(self):
         scenarios = (
             'vm-status-Running', 'vm-status-Starting', 'vm-status-Stopping',
             'vm-status-Unknown', 'vm-status-', 'vm-status-missing', 'vm-status-null',
@@ -826,7 +757,7 @@ class RecoveryTests(unittest.TestCase):
         )
         for scenario in scenarios:
             with self.subTest(scenario=scenario):
-                case = RecoveryTests('test_success_contract')
+                case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 before = {path.name: path.read_bytes() for path in case.out.iterdir()}
@@ -834,54 +765,53 @@ class RecoveryTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stderr)
                 self.assertTrue(case.Calls())
                 self.assertTrue(all(call[0] == 'get' for call in case.Calls()))
-                self.assertFalse((case.root / 'pod.json').exists())
+                self.assertFalse(case.VirtctlArgv())
                 self.assertEqual(before, {path.name: path.read_bytes() for path in case.out.iterdir()})
                 if scenario == 'api-error':
                     self.assertEqual(result.returncode, 1, result.stderr)
                     self.assertIn('mock API unavailable', result.stderr)
 
-    def test_unsafe_failures_stop_executed_script(self):
+    def test_Extractor_UnsafeFailuresStopScript(self):
         for scenario in ('api-error', 'bad-json', 'vm-status-Running', 'vm-status-Starting', 'metadata-error'):
             with self.subTest(scenario=scenario):
-                case = RecoveryTests('test_success_contract')
+                case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 if scenario == 'metadata-error':
                     case.metadata['guestPvc'] = False
                 result = case.RunRecovery(scenario)
                 self.assertNotEqual(result.returncode, 0, result.stderr)
-                self.assertFalse(any(call[0] in ('apply', 'cp') for call in case.Calls()))
+                self.assertFalse(any(call[0] == 'cp' for call in case.Calls()))
+                self.assertFalse(case.VirtctlArgv())
                 self.assertFalse((case.root / 'helper-pod').exists())
                 self.assertFalse((case.out / 'extraction-summary.json').exists())
 
-    def test_cleanup_absent_helper_is_idempotent_with_blocking_delete(self):
+    def test_Cleanup_AbsentHelperIsIdempotentWithBlockingDelete(self):
         result = self.RunRecovery('helper-absent')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.AssertDeleted()
 
-    def test_empty_helper_exit_trap_makes_no_cleanup_calls(self):
+    def test_Cleanup_EmptyHelperExitTrapMakesNoCleanupCalls(self):
         result = self.RunRecovery('api-error')
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual([call[0] for call in self.Calls()], ['get'])
         self.assertIn('Cleanup', result.stderr)
-        self.assertIn('1: parameter null or not set', result.stderr)
+        self.assertNotIn('parameter null or not set', result.stderr)
         self.assertFalse((self.root / 'helper-pod').exists())
 
-    def test_cleanup_error_replaces_original_failure_on_exit(self):
+    def test_Cleanup_ErrorReplacesOriginalFailureOnExit(self):
         mock = self.bin / 'oc'
         mock.write_text(mock.read_text().replace("scenario == 'cleanup-error'", "scenario == 'wait-error'"))
         result = self.RunRecovery('wait-error')
         self.assertEqual(result.returncode, 25, result.stderr)
         self.assertIn('mock startup timeout', result.stderr)
         self.assertIn('mock delete failure', result.stderr)
-        calls = [call[0] for call in self.Calls()]
-        self.assertEqual(calls[0], 'get')
-        self.assertCountEqual(calls[1:3], ['create', 'apply'])
-        self.assertEqual(calls[3:], ['wait', 'delete'])
+        self.assertEqual([call[0] for call in self.Calls()],
+                         ['get', 'get', 'wait', 'wait', 'delete'])
         self.assertTrue((self.root / 'helper-pod').exists())
         self.assertFalse((self.out / 'extraction-summary.json').exists())
 
-    def test_empty_cleanup_argument_replaces_malformed_vm_json_status(self):
+    def test_Cleanup_EmptyArgumentReplacesMalformedVmJsonStatus(self):
         result = self.RunRecovery('bad-json')
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn('parse error', result.stderr)
@@ -890,22 +820,27 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse((self.out / 'parse-dump-header.json').exists())
         self.assertFalse((self.out / 'extraction-summary.json').exists())
 
-    def test_cleanup_has_only_exit_trap_and_supplied_commands(self):
+    def test_Cleanup_HasOnlyExitTrapAndSuppliedCommands(self):
         source = recovery.read_text()
         self.assertNotIn('hasPod', source)
         self.assertNotIn("trap 'exit 130' INT", source)
         self.assertNotIn("trap 'exit 143' TERM", source)
-        self.assertEqual(re.findall(r'^trap .*$', source, re.MULTILINE), ['trap \'Cleanup "${helperPod}"\' EXIT'])
+        self.assertEqual(re.findall(r'^trap .*$', source, re.MULTILINE), [(
+            'trap \'Cleanup $? ${guestfsPid} ${guestfsStdIn} '
+            '"${hlprPod}"\' EXIT')])
         cleanup = re.search(r'^function Cleanup \(\) \{\n.*?^\}', source, re.MULTILINE | re.DOTALL).group()
         self.assertNotIn('timeout --', cleanup)
         self.assertNotIn('--wait=false', cleanup)
         self.assertNotIn('--request-timeout', cleanup)
 
-    def test_parameterized_helper_arguments_and_native_calls(self):
+    def test_CleanupAndFindNTFS_ValidateAndUseArgumentsOverGlobals(self):
         source = recovery.read_text()
         for name, arguments, expected in (
-            ('Cleanup', [], 1), ('Cleanup', [''], 1),
-            ('Cleanup', ['other-pod'], 0), ('Cleanup', ['other-pod', 'ignored'], 0),
+            ('Cleanup', [], 1), ('Cleanup', ['0', '0', '0'], 1),
+            ('Cleanup', ['0', '0', '0', ''], 0),
+            ('Cleanup', ['0', '0', '0', 'other-pod'], 0),
+            ('Cleanup', ['0', 'LIVE', '0', 'other-pod'], 0),
+            ('Cleanup', ['3', 'LIVE', '0', 'other-pod', 'ignored'], 3),
             ('FindNTFS', [], 1), ('FindNTFS', ['other-pod'], 1),
             ('FindNTFS', ['', 'other-container'], 1), ('FindNTFS', ['other-pod', ''], 1),
             ('FindNTFS', ['other-pod', 'other-container'], 0),
@@ -914,23 +849,36 @@ class RecoveryTests(unittest.TestCase):
             with self.subTest(name=name, arguments=arguments):
                 callsFile = self.root / 'oc-argv.jsonl'
                 callsFile.unlink(missing_ok=True)
+                (self.root / 'helper-pod').touch()
                 helper = re.search(r'^function ' + name + r' \(\) \{\n.*?^\}', source,
                                    re.MULTILINE | re.DOTALL).group()
+                live = ('sleep 0.2 &\nset -- "${@/#LIVE/$!}"\n'
+                        if 'LIVE' in arguments else '')
                 command = ('set -euxo pipefail; shopt -s inherit_errexit\n'
-                           'typeset ns=fixture-ns helperPod=wrong-pod helperPodCtr=wrong-container\n'
-                           + helper + '\n' + name + ' "$@"\n')
+                           'typeset ns=fixture-ns hlprPod=wrong-pod '
+                           'helperPodCtr=wrong-container\n'
+                           + helper + '\n' + live + name + ' "$@"\n')
                 result = subprocess.run(['bash', '-c', command, 'argument-fixture', *arguments],
                                         env=self.env, text=True, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 calls = [json.loads(line) for line in callsFile.read_text().splitlines()] if callsFile.exists() else []
-                if expected:
+                if expected == 1:
                     self.assertEqual(calls, [])
-                    self.assertIn('parameter null or not set', result.stderr)
+                    self.assertIn('parameter not set' if name == 'Cleanup' else
+                                  'parameter null or not set', result.stderr)
                 elif name == 'Cleanup':
+                    # No child (PID 0) means nothing to delete or reap.
+                    self.assertNotIn('+ kill -0 0\n', result.stderr)
+                    self.assertNotIn('+ wait 0\n', result.stderr)
                     self.assertEqual(calls, [
                         ['-n', 'fixture-ns', 'delete', 'pod/other-pod', '--ignore-not-found',
                          '--timeout=60s', '--wait=true'],
-                    ])
+                    ] if arguments[1] == 'LIVE' else [])
+                    if arguments[1] == 'LIVE':
+                        reap = result.stderr.index('+ wait ')
+                        delete = result.stderr.index(
+                            '+ oc -n fixture-ns delete')
+                        self.assertEqual(reap < delete, arguments[0] == '0')
                 else:
                     self.assertEqual(calls, [[
                         '-n', 'fixture-ns', 'exec', 'other-pod', '-c', 'other-container', '--',
@@ -938,18 +886,19 @@ class RecoveryTests(unittest.TestCase):
                     ]])
                     self.assertEqual(result.stdout, '/dev/sda2\n/dev/sda3\n/dev/sda4\n')
 
-    def test_parameterized_helpers_have_direct_main_and_exit_callers(self):
+    def test_CleanupAndFindNTFS_HaveDirectMainAndExitCallers(self):
         source = recovery.read_text()
-        self.assertIn('done 0< <(FindNTFS "${helperPod}" "${helperPodCtr}")', source)
-        self.assertIn('\nCleanup "${helperPod}"\n', source)
+        self.assertIn('done 0< <(FindNTFS "${hlprPod}" "${helperPodCtr}")',
+                      source)
+        self.assertIn('"${hlprPod}"\' EXIT', source)
         self.assertNotIn('ntfsOutput', source)
         self.assertNotRegex(source, r'\bcontainer=|\$\{container\}|\bdevice=|\$\{device\}')
         self.assertNotIn('Cleanup ||', source)
 
-    def test_cleanup_wait_and_delete_failures_remain_visible(self):
+    def test_Cleanup_WaitAndDeleteFailuresRemainVisible(self):
         for scenario in ('cleanup-error', 'cleanup-wait-error', 'cleanup-wait-timeout'):
             with self.subTest(scenario=scenario):
-                case = RecoveryTests('test_success_contract')
+                case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 result = case.RunRecovery(scenario)
@@ -961,13 +910,13 @@ class RecoveryTests(unittest.TestCase):
                 self.assertIn('mock delete failure' if scenario == 'cleanup-error' else
                               'mock deletion wait failed', result.stderr)
 
-    def test_sigint_without_custom_trap_can_continue(self):
+    def test_Extractor_SigintWithoutCustomTrapCanContinue(self):
         result = self.RunRecovery('signal-int')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.out / 'extraction-summary.json').exists())
         self.AssertDeleted()
 
-    def test_obsolete_storage_and_image_policy_is_not_consulted(self):
+    def test_Extractor_IgnoresObsoleteStorageAndImagePolicy(self):
         identity = self.root / 'identity'
         self.marker.rename(identity)
         self.marker.symlink_to(identity)
@@ -981,37 +930,25 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.AssertDeleted()
 
-    def test_watcher_recovery_uses_metadata_only(self):
+    def test_Recover_UsesMetadataOnly(self):
         self.env.pop('BSOD_DET__GUEST_FS__CTR_IMG', None)
         self.env['BSOD_DET__GUESTFS__NTFS_IMAGE'] = 'registry.test/legacy:ignored'
-        watcher = (hostDir / 'watch-crash.sh').read_text()
-        runTimed = re.search(r'^function RunTimed \(\) \{.*\}$', watcher, re.MULTILINE).group()
-        recover = re.search(r'^function Recover \(\) \{\n.*?^\}', watcher, re.MULTILINE | re.DOTALL).group()
+        command = WatcherDispatchCommand()
         self.meta.write_text(json.dumps(self.metadata))
-        command = ('set -euxo pipefail; shopt -s inherit_errexit\n'
-                   'typeset scriptDir="${1}" metadataFile="${2}" pipelineLog="${3}"\n'
-                   + runTimed + '\n' + recover + '\nRecover\n')
         result = subprocess.run(['bash', '-c', command, 'watcher-fixture', str(hostDir),
                                  str(self.meta), str(self.root / 'pipeline.log')],
                                 cwd=self.root, env=self.env, text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr + (self.root / 'pipeline.log').read_text())
         self.assertTrue(json.loads((self.out / 'extraction-summary.json').read_text())['ok'])
-        self.assertNotIn('--out', recover)
-        pod = json.loads((self.root / 'pod.json').read_text())
-        self.assertEqual(pod['spec']['containers'][0]['image'],
-                         'quay.io/konveyor/oadp-vmfr-access:latest')
+        argv, = self.VirtctlArgv()
+        self.assertEqual(argv[argv.index('--image') + 1], dfltImg)
         self.AssertDeleted()
 
-    def test_watcher_reports_transient_cleanup_failure(self):
-        watcher = (hostDir / 'watch-crash.sh').read_text()
-        runTimed = re.search(r'^function RunTimed \(\) \{.*\}$', watcher, re.MULTILINE).group()
-        recover = re.search(r'^function Recover \(\) \{\n.*?^\}', watcher, re.MULTILINE | re.DOTALL).group()
-        command = ('set -euxo pipefail; shopt -s inherit_errexit\n'
-                   'typeset scriptDir="${1}" metadataFile="${2}" pipelineLog="${3}"\n'
-                   + runTimed + '\n' + recover + '\nRecover\n')
+    def test_Recover_ReportsTransientCleanupFailure(self):
+        command = WatcherDispatchCommand()
         for scenario, expected in (('transient-delete', 25), ('transient-wait', 28)):
             with self.subTest(scenario=scenario):
-                case = RecoveryTests('test_success_contract')
+                case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 case.meta.write_text(json.dumps(case.metadata))
@@ -1027,10 +964,10 @@ class RecoveryTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, log)
                 self.assertEqual(result.returncode, expected, log)
 
-    def test_executable_reports_transient_cleanup_failure(self):
+    def test_Extractor_ReportsTransientCleanupFailure(self):
         for scenario, expected in (('transient-delete', 25), ('transient-wait', 28)):
             with self.subTest(scenario=scenario):
-                case = RecoveryTests('test_success_contract')
+                case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 result = case.RunRecovery(scenario)
@@ -1040,45 +977,20 @@ class RecoveryTests(unittest.TestCase):
                 self.assertFalse((case.root / 'helper-pod').exists())
                 self.assertFalse((case.out / 'extraction-summary.json').exists())
 
-    def test_relative_repository_path_resolves_helpers(self):
+    def test_Extractor_RelativeRepositoryPathResolvesHelpers(self):
         repoRoot = Path(__file__).resolve().parents[3]
         result = self.RunRecovery(script=os.path.relpath(recovery, repoRoot), cwd=repoRoot)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads((self.out / 'extraction-summary.json').read_text())['ok'])
         self.AssertDeleted()
 
-    def test_absolute_path_from_unrelated_directory_resolves_helpers(self):
+    def test_Extractor_AbsolutePathFromUnrelatedDirectoryResolvesHelpers(self):
         result = self.RunRecovery(cwd=self.root)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads((self.out / 'extraction-summary.json').read_text())['ok'])
         self.AssertDeleted()
 
-    def test_container_recover_dispatch(self):
-        self.env['BSOD_DET__GUEST_FS__CTR_IMG'] = ''
-        self.env['BSOD_DET__GUESTFS__NTFS_IMAGE'] = 'registry.test/legacy:ignored'
-        entrypoint = Path(__file__).resolve().parents[3] / 'image/container/bsod-detector/entrypoint.sh'
-        self.meta.write_text(json.dumps(self.metadata))
-        command = '''set -euxo pipefail; shopt -s inherit_errexit
-function exec () {
-    [ "$1" = "/usr/local/bin/${MOCK_EXTRACTOR_NAME}" ] || return 99
-    shift
-    command "${MOCK_EXTRACTOR}" "$@"
-}
-source "$1" "${@:2}"
-'''
-        result = subprocess.run(['bash', '-c', command, 'container-fixture', str(entrypoint),
-                                 '--metadata', str(self.meta)], cwd=self.root,
-                                env=dict(self.env, MODE='recover', EVIDENCE_DIR=str(self.root),
-                                         MOCK_EXTRACTOR=str(recovery), MOCK_EXTRACTOR_NAME=recovery.name),
-                                text=True, capture_output=True, timeout=10)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(json.loads((self.out / 'extraction-summary.json').read_text())['ok'])
-        pod = json.loads((self.root / 'pod.json').read_text())
-        self.assertEqual(pod['spec']['containers'][0]['image'],
-                         'quay.io/konveyor/oadp-vmfr-access:latest')
-        self.AssertDeleted()
-
-    def test_diagnostics_follow_invoked_name(self):
+    def test_Extractor_DiagnosticsFollowInvokedName(self):
         alias = self.root / 'fixture-extractor.sh'
         alias.symlink_to(recovery)
         for args, expected, message in (
@@ -1096,7 +1008,7 @@ source "$1" "${@:2}"
         self.assertIn('Missing `.guestPvc` in metadata.', result.stderr)
         self.assertFalse(self.Calls())
 
-    def test_metadata_guard_rejects_missing_or_unreadable_inputs(self):
+    def test_Extractor_RejectsMissingOrUnreadableMetadata(self):
         unreadable = self.root / 'unreadable.json'
         unreadable.write_text('{}')
         unreadable.chmod(0o000)
@@ -1114,7 +1026,7 @@ source "$1" "${@:2}"
                 self.assertEqual(result.stdout, '')
         self.assertFalse(self.Calls())
 
-    def test_preserves_watcher_parser(self):
+    def test_Extractor_PreservesWatcherParserOutput(self):
         parser = self.out / 'parse-dump-header.json'
         content = '{"ok":true,"totalDumps":0,"dumps":[],"fixture":"watcher"}\n'
         parser.write_text(content)
@@ -1122,7 +1034,7 @@ source "$1" "${@:2}"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(parser.read_text(), content)
 
-    def test_invalid_parser_fails_and_cleans(self):
+    def test_Extractor_InvalidParserFailsAndCleans(self):
         (self.out / 'parse-dump-header.json').write_text('{"ok":false}')
         result = self.RunRecovery()
         self.assertEqual(result.returncode, 1)
@@ -1130,11 +1042,11 @@ source "$1" "${@:2}"
         self.assertIn("jq -e '.ok == true'", result.stderr)
         self.assertFalse((self.out / 'stage-errors.jsonl').exists())
 
-    def test_failure_stages(self):
+    def test_Extractor_FailureStagesFailAndCleanUp(self):
         for scenario in ('wait-error', 'no-guestfish', 'discovery-error', 'exec-error', 'copy-error',
                          'empty-copy', 'no-ntfs', 'cleanup-error'):
             with self.subTest(scenario=scenario):
-                case = RecoveryTests('test_success_contract')
+                case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 result = case.RunRecovery(scenario)
@@ -1145,10 +1057,10 @@ source "$1" "${@:2}"
                 if scenario != 'cleanup-error':
                     self.assertFalse(list(case.out.glob('**/*.evtx')))
 
-    def test_discovery_failure_or_empty_result_stops_and_cleans(self):
+    def test_Extractor_DiscoveryFailureOrEmptyResultStopsAndCleans(self):
         for scenario in ('discovery-error', 'discovery-partial-error', 'no-ntfs', 'empty-filesystems'):
             with self.subTest(scenario=scenario):
-                case = RecoveryTests('test_success_contract')
+                case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 result = case.RunRecovery(scenario)
@@ -1161,7 +1073,7 @@ source "$1" "${@:2}"
                 if scenario.startswith('discovery-'):
                     self.assertIn('mock discovery failure', result.stderr)
 
-    def test_find_ntfs_status_in_conditional_context(self):
+    def test_FindNTFS_StatusEvaluatedInConditionalContext(self):
         helper = re.search(r'^function FindNTFS \(\) \{\n.*?^\}', recovery.read_text(), re.MULTILINE | re.DOTALL).group()
         self.assertIn('done 0< <(\n        oc -n "${ns}" exec', helper)
         self.assertNotIn('output=', helper)
@@ -1180,31 +1092,21 @@ source "$1" "${@:2}"
                 if scenario.startswith('discovery-'):
                     self.assertIn('mock discovery failure', result.stderr)
 
-    def test_failed_apply_stops_before_extraction(self):
-        result = self.RunRecovery('apply-error')
-        self.assertNotEqual(result.returncode, 0, result.stderr)
-        calls = [call[0] for call in self.Calls()]
-        self.assertEqual(calls[0], 'get')
-        self.assertCountEqual(calls[1:3], ['create', 'apply'])
-        self.assertEqual(calls[3:], ['delete', 'wait'])
-        self.AssertDeleted()
-        self.assertFalse((self.root / 'helper-pod').exists())
-
-    def test_unsafe_inputs_never_apply(self):
+    def test_Extractor_UnsafeInputsNeverLaunchHelper(self):
         for scenario in ('api-error', 'bad-json', 'vm-status-Running', 'vm-status-Starting'):
             with self.subTest(scenario=scenario):
-                case = RecoveryTests('test_success_contract')
+                case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 result = case.RunRecovery(scenario)
                 self.assertNotEqual(result.returncode, 0, result.stderr)
-                self.assertFalse(any(call[0] == 'apply' for call in case.Calls()))
+                self.assertFalse(case.VirtctlArgv())
                 if scenario == 'api-error':
                     self.assertIn('mock API unavailable', result.stderr)
                 if scenario == 'bad-json':
                     self.assertIn('parse error', result.stderr)
 
-    def test_only_consumed_metadata_fields_are_required(self):
+    def test_Extractor_RequiresOnlyConsumedMetadataFields(self):
         self.metadata = {key: self.metadata[key] for key in
                          ('runId', 'outputDir', 'namespace', 'vm', 'guestPvc')}
         self.marker.unlink()
@@ -1213,11 +1115,11 @@ source "$1" "${@:2}"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.AssertDeleted()
 
-    def test_malformed_required_fields_fail_before_mutation(self):
+    def test_Extractor_MalformedRequiredFieldsFailBeforeMutation(self):
         for field in ('runId', 'outputDir', 'namespace', 'vm', 'guestPvc'):
             for value in ('missing', None, '', 42, [], {}, False, True):
                 with self.subTest(field=field, value=value):
-                    case = RecoveryTests('test_success_contract')
+                    case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
                     case.setUp()
                     self.addCleanup(case.doCleanups)
                     if value == 'missing':
@@ -1232,7 +1134,7 @@ source "$1" "${@:2}"
                     self.assertFalse(case.Calls())
                     self.assertEqual({path.name: path.read_bytes() for path in case.out.iterdir()}, before)
 
-    def test_metadata_mapping_preserves_schema_and_treats_values_as_data(self):
+    def test_Extractor_MetadataMappingPreservesSchemaAndTreatsValuesAsData(self):
         source = recovery.read_text()
         self.assertIn('[guestPVC]=.guestPvc', source)
         self.assertIn('typeset -n varRef="${k}"', source)
@@ -1249,13 +1151,12 @@ source "$1" "${@:2}"
         result = self.RunRecovery()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(sentinel.exists())
-        pod = json.loads((self.root / 'pod.json').read_text())
-        self.assertEqual(pod['spec']['volumes'][0]['persistentVolumeClaim']['claimName'], 'rootdisk')
+        self.assertEqual(self.VirtctlArgv()[0][-1], 'rootdisk')
         summary = json.loads((self.out / 'extraction-summary.json').read_text())
         self.assertEqual(summary['vm'], self.metadata['vm'])
         self.AssertDeleted()
 
-    def test_metadata_loop_preserves_all_five_literal_values(self):
+    def test_Extractor_MetadataLoopPreservesAllFiveLiteralValues(self):
         source = recovery.read_text()
         loop = source[source.index("typeset k=''"):source.index('mkdir -p "${outDir}"')]
         mappings = {'runId': 'runId', 'outDir': 'outputDir', 'ns': 'namespace',
@@ -1275,19 +1176,21 @@ source "$1" "${@:2}"
         self.assertFalse(sentinel.exists())
         self.assertFalse(self.Calls())
 
-    def test_sigterm_uses_default_signal_and_exit_cleanup(self):
+    def test_Extractor_SigtermUsesDefaultSignalAndExitCleanup(self):
         result = self.RunRecovery('signal')
         self.assertEqual(result.returncode, -15, result.stderr)
         self.AssertDeleted()
         self.assertFalse((self.out / 'stage-errors.jsonl').exists())
 
-    def test_extractor_inherits_streams_without_log_artifacts(self):
+    def test_Extractor_InheritsStreamsWithoutLogArtifacts(self):
         source = recovery.read_text()
         for obsolete in ('RecordError', 'extractLog', 'stageErrors', 'extraction.log'):
             self.assertNotIn(obsolete, source)
         mock = self.bin / 'oc'
         mock.write_text(mock.read_text().replace('args = sys.argv[1:]',
-                        'args = sys.argv[1:]\nif args[0] == "apply": print("mock native stdout")\n'
+                        'args = sys.argv[1:]\n'
+                        'if "delete" in args[:3]:\n'
+                        '    print("mock native stdout")\n'
                         'print("mock native stderr", file=sys.stderr)'))
         result = self.RunRecovery()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1297,7 +1200,7 @@ source "$1" "${@:2}"
         self.assertFalse((self.out / 'stage-errors.jsonl').exists())
         self.AssertDeleted()
 
-    def test_watcher_stage_errors_are_read_without_modification(self):
+    def test_Extractor_ReadsWatcherStageErrorsWithoutModification(self):
         errors = self.out / 'stage-errors.jsonl'
         content = '{"stage":"watcher","error":"prior watcher failure","at":"fixture"}\n'
         errors.write_text(content)
@@ -1311,7 +1214,7 @@ source "$1" "${@:2}"
         self.assertFalse(summary['ok'])
         self.AssertDeleted()
 
-    def test_cli_statuses(self):
+    def test_Extractor_HelpSucceedsAndRejectsUnknownOrRemovedOptions(self):
         for args, expected in ((('--help',), 0), (('--unknown',), 2), (('--out', str(self.out)), 2)):
             with self.subTest(args=args):
                 result = self.RunRecovery('', *args)
@@ -1354,11 +1257,11 @@ class ArchiveRecoveryTests(unittest.TestCase):
         self.assertFalse(list(self.out.rglob('*.evtx')))
         self.assertFalse(list(self.out.glob('guestFS_*')))
         self.assertFalse(any(call[0] == 'cp' for call in self.Calls()))
-        pod = json.loads((self.root / 'pod.json').read_text())
         for call in self.Calls():
             if call[0] == 'exec':
-                self.assertEqual(call[3].removeprefix('pod/'), pod['metadata']['name'])
-                self.assertEqual(call[call.index('-c') + 1], pod['spec']['containers'][0]['name'])
+                self.assertEqual(call[3].split('/', 1)[-1],
+                                 'libguestfs-tools-rootdisk')
+                self.assertEqual(call[call.index('-c') + 1], 'libguestfs')
         self.assertFalse((self.out / 'extraction-summary.json').exists())
         self.assertFalse((self.root / 'reliability-invoked').exists())
         check = subprocess.run(['sha256sum', '-c', 'checksums.sha256'], cwd=self.out,
@@ -1366,7 +1269,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
         self.assertEqual(check.returncode, 0, check.stderr)
         self.AssertDeleted()
 
-    def test_archive_contains_only_requested_files_and_validator_remains_deferred(self):
+    def test_Extractor_ArchiveContainsOnlyRequestedFilesAndValidatorRemainsDeferred(self):
         result = self.RunRecovery()
         self.AssertSummaryBypassed(result)
         content = self.ArchiveContents()
@@ -1374,7 +1277,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
                     for name in ('System', 'Application')}
         self.assertEqual(content, expected)
 
-    def test_existing_summary_and_stage_errors_are_not_revalidated_or_modified(self):
+    def test_Extractor_ExistingSummaryAndStageErrorsAreNotRevalidatedOrModified(self):
         summary = self.out / 'extraction-summary.json'
         stageErrors = self.out / 'stage-errors.jsonl'
         summary.write_bytes(b'preexisting summary sentinel')
@@ -1387,7 +1290,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
         self.assertEqual(len(self.ArchiveContents()), 2)
         self.AssertDeleted(count=1)
 
-    def test_json_stubs_and_checksum_manifest_contents(self):
+    def test_Extractor_WritesJsonStubsAndChecksumManifest(self):
         (self.out / 'extra data.dat').write_bytes(b'include this file')
         (self.out / 'nested').mkdir()
         (self.out / 'nested' / 'data.dat').write_bytes(b'nested data')
@@ -1414,10 +1317,10 @@ class ArchiveRecoveryTests(unittest.TestCase):
             self.assertEqual((self.out / name).stat().st_mode & 0o777, 0o600)
         self.assertFalse((self.out / 'checksums.sha256.tmp').exists())
 
-    def test_existing_json_modes_and_checksum_replacement(self):
+    def test_Extractor_KeepsExistingJsonModesAndReplacesChecksum(self):
         for content in ('', '{"ok":true,"totalDumps":0,"dumps":[],"watcher":"preserve"}\n'):
             with self.subTest(parser=content):
-                case = ArchiveRecoveryTests('test_archive_contains_only_requested_files_and_validator_remains_deferred')
+                case = ArchiveRecoveryTests('test_Extractor_ArchiveContainsOnlyRequestedFilesAndValidatorRemainsDeferred')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 parser = case.out / 'parse-dump-header.json'
@@ -1442,7 +1345,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
                 self.assertNotIn('overwrite existing checksum', checksum.read_text())
                 self.assertFalse((case.out / 'checksums.sha256.tmp').exists())
 
-    def test_existing_archive_is_replaced_not_appended(self):
+    def test_Extractor_ReplacesExistingArchiveInsteadOfAppending(self):
         archive = self.out / 'guest-fs--crash-info.tgz'
         original = b'preexisting archive sentinel' * 4096
         archive.write_bytes(original)
@@ -1457,7 +1360,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
         self.assertTrue(payload.eof)
         self.assertEqual(payload.unused_data, b'')
 
-    def test_existing_watcher_files_are_not_deleted_or_modified(self):
+    def test_Extractor_KeepsExistingWatcherFilesUnmodified(self):
         parser = self.out / 'parse-dump-header.json'
         parser.write_text('{"ok":true,"totalDumps":0,"dumps":[],"watcher":"preserve"}\n')
         note = self.out / 'watcher.log'
@@ -1469,7 +1372,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
         self.assertEqual(len(self.ArchiveContents()), 2)
         self.assertEqual({path: path.read_bytes() for path in watched}, before)
 
-    def test_helper_filesystem_mkdir_test_and_timestamp_path(self):
+    def test_Extractor_CreatesTimestampedDirectoryInHelperFilesystem(self):
         result = self.RunRecovery()
         self.AssertSummaryBypassed(result)
         calls = self.Calls()
@@ -1494,7 +1397,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
             self.assertEqual(command[-1], directories[0])
         self.assertEqual(len(self.ArchiveContents()), 2)
 
-    def test_guestfish_probe_and_each_copy_are_readonly(self):
+    def test_Extractor_GuestfishProbeAndEachCopyAreReadonly(self):
         result = self.RunRecovery()
         self.AssertSummaryBypassed(result)
         commands = [call[call.index('--') + 1:] for call in self.Calls() if call[0] == 'exec']
@@ -1514,134 +1417,94 @@ class ArchiveRecoveryTests(unittest.TestCase):
         self.assertEqual(tar[0][1:3], ['zc', '-C'])
         self.assertEqual(tar[0][-1], './')
 
-    def test_each_missing_file_does_not_discard_the_other(self):
+    def test_Extractor_EachMissingFileDoesNotDiscardTheOther(self):
         for scenario, expected in (('system-missing', 'Application.evtx'), ('partial-batch', 'System.evtx')):
             with self.subTest(scenario=scenario):
-                case = ArchiveRecoveryTests('test_archive_contains_only_requested_files_and_validator_remains_deferred')
+                case = ArchiveRecoveryTests('test_Extractor_ArchiveContainsOnlyRequestedFilesAndValidatorRemainsDeferred')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 result = case.RunRecovery(scenario)
                 case.AssertSummaryBypassed(result)
                 self.assertEqual(list(case.ArchiveContents()), ['Windows/System32/winevt/Logs/' + expected])
 
-    def test_failed_copies_can_return_zero_with_empty_archive(self):
+    def test_Extractor_FailedCopiesCanReturnZeroWithEmptyArchive(self):
         result = self.RunRecovery('copy-error')
         self.AssertSummaryBypassed(result)
         self.assertEqual(self.ArchiveContents(), {})
 
-    def test_remote_mkdir_failure_does_not_create_runner_destination(self):
+    def test_Extractor_RemoteMkdirFailureDoesNotCreateRunnerDestination(self):
         result = self.RunRecovery('mkdir-error')
         self.AssertSummaryBypassed(result)
         self.assertFalse((self.out / 'guest-fs--crash-info.tgz').exists())
         self.assertFalse(any('tar' in call for call in self.Calls()))
         self.assertFalse(list((self.root / 'helper-fs').rglob('*.evtx')))
 
-    def test_helper_directory_test_failure_prevents_tar(self):
+    def test_Extractor_HelperDirectoryTestFailurePreventsTar(self):
         result = self.RunRecovery('helper-test-error')
         self.AssertSummaryBypassed(result)
         self.assertFalse((self.out / 'guest-fs--crash-info.tgz').exists())
         self.assertFalse(any('tar' in call for call in self.Calls()))
 
-    def test_tar_failure_keeps_status_partial_archive_and_cleans_helper(self):
+    def test_Extractor_TarFailureKeepsStatusPartialArchiveAndCleansHelper(self):
         result = self.RunRecovery('tar-error')
         self.assertEqual(result.returncode, 35, result.stderr)
         self.assertEqual((self.out / 'guest-fs--crash-info.tgz').read_bytes(), b'partial archive')
         self.assertFalse((self.out / 'extraction-summary.json').exists())
         self.AssertDeleted()
 
-    def test_native_wait_apply_and_cleanup_failures_remain_nonzero(self):
-        for scenario, expected in (('wait-error', 19), ('apply-error', 18), ('cleanup-error', 25), ('cleanup-wait-error', 28),
+    def test_Extractor_NativeWaitVirtctlAndCleanupFailuresReturnTheirStatus(self):
+        for scenario, expected in (('wait-error', 19), ('virtctl-error', 41),
+                                   ('cleanup-error', 25),
+                                   ('cleanup-wait-error', 28),
                                    ('transient-delete', 25), ('transient-wait', 28)):
             with self.subTest(scenario=scenario):
-                case = ArchiveRecoveryTests('test_archive_contains_only_requested_files_and_validator_remains_deferred')
+                case = ArchiveRecoveryTests('test_Extractor_ArchiveContainsOnlyRequestedFilesAndValidatorRemainsDeferred')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 result = case.RunRecovery(scenario)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 self.assertFalse((case.out / 'extraction-summary.json').exists())
+                if scenario == 'virtctl-error':
+                    self.assertFalse([call for call in case.Calls()
+                                      if call[0] in ('delete', 'exec')])
+                    continue
                 case.AssertDeleted(count=1, waitCount=0 if scenario in ('cleanup-error', 'transient-delete') else 1)
-                if scenario in ('wait-error', 'apply-error'):
+                if scenario == 'wait-error':
                     self.assertFalse(any(call[0] == 'exec' for call in case.Calls()))
                     self.assertFalse((case.out / 'guest-fs--crash-info.tgz').exists())
 
-    def test_failed_discovery_still_cleans_without_copy_or_archive(self):
+    def test_Extractor_FailedDiscoveryStillCleansWithoutCopyOrArchive(self):
         result = self.RunRecovery('discovery-error')
         self.AssertSummaryBypassed(result)
         self.assertFalse((self.out / 'guest-fs--crash-info.tgz').exists())
         self.assertFalse(any(call[0] == 'exec' and 'bash' in call for call in self.Calls()))
 
-    def test_actual_watcher_consumer_returns_archive_without_summary_validation(self):
-        watcher = (hostDir / 'watch-crash.sh').read_text()
-        runTimed = re.search(r'^function RunTimed \(\) \{.*\}$', watcher, re.MULTILINE).group()
-        recover = re.search(r'^function Recover \(\) \{\n.*?^\}', watcher, re.MULTILINE | re.DOTALL).group()
+    def test_Recover_ReturnsArchiveWithoutSummaryValidation(self):
+        command = WatcherDispatchCommand()
         self.meta.write_text(json.dumps(self.metadata))
-        command = ('set -euxo pipefail; shopt -s inherit_errexit\n'
-                   'typeset scriptDir="${1}" metadataFile="${2}" pipelineLog="${3}"\n'
-                   + runTimed + '\n' + recover + '\nRecover\n')
         result = subprocess.run(['bash', '-c', command, 'watcher-fixture', str(hostDir),
                                  str(self.meta), str(self.root / 'pipeline.log')],
                                 cwd=self.root, env=self.env, text=True, capture_output=True, timeout=10)
         self.AssertSummaryBypassed(result)
         self.assertEqual(len(self.ArchiveContents()), 2)
 
-    def test_actual_container_consumer_returns_archive_without_summary_validation(self):
-        entrypoint = Path(__file__).resolve().parents[3] / 'image/container/bsod-detector/entrypoint.sh'
-        self.meta.write_text(json.dumps(self.metadata))
-        command = '''set -euxo pipefail; shopt -s inherit_errexit
-function exec () {
-    [ "$1" = "/usr/local/bin/${MOCK_EXTRACTOR_NAME}" ] || return 99
-    shift
-    command "${MOCK_EXTRACTOR}" "$@"
-}
-source "$1" "${@:2}"
-'''
-        result = subprocess.run(['bash', '-c', command, 'container-fixture', str(entrypoint),
-                                 '--metadata', str(self.meta)], cwd=self.root,
-                                env=dict(self.env, MODE='recover', EVIDENCE_DIR=str(self.root),
-                                         MOCK_EXTRACTOR=str(recovery), MOCK_EXTRACTOR_NAME=recovery.name),
-                                text=True, capture_output=True, timeout=10)
-        self.AssertSummaryBypassed(result)
-        self.assertEqual(len(self.ArchiveContents()), 2)
-
-    def test_early_vm_failures_cleanup_generated_name_in_actual_consumers(self):
-        watcher = (hostDir / 'watch-crash.sh').read_text()
-        runTimed = re.search(r'^function RunTimed \(\) \{.*\}$', watcher, re.MULTILINE).group()
-        recover = re.search(r'^function Recover \(\) \{\n.*?^\}', watcher, re.MULTILINE | re.DOTALL).group()
-        entrypoint = Path(__file__).resolve().parents[3] / 'image/container/bsod-detector/entrypoint.sh'
-        for consumer in ('executable', 'watcher', 'container'):
+    def test_ExtractorAndRecover_EarlyVmFailuresSkipHelper(self):
+        dispatch = WatcherDispatchCommand()
+        # Each early VM failure, through the extractor itself and through the call bsod-watcher.sh makes.
+        for consumer in ('executable', 'watcher'):
             for scenario in ('vm-status-Running', 'api-error'):
                 with self.subTest(consumer=consumer, scenario=scenario):
-                    case = RecoveryTests('test_success_contract')
+                    case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
                     case.setUp()
                     self.addCleanup(case.doCleanups)
-                    date = case.bin / 'date'
-                    date.write_text('#!/usr/bin/env bash\n'
-                                    'printf "%s\\n" "$*" >> "${MOCK_ROOT}/date-calls"\n'
-                                    'printf "1792796000\\n"\n')
-                    date.chmod(0o755)
                     case.meta.write_text(json.dumps(case.metadata))
                     env = dict(case.env, SCENARIO=scenario)
                     if consumer == 'executable':
                         command = [str(recovery), '--metadata', str(case.meta)]
-                    elif consumer == 'watcher':
-                        body = ('set -euxo pipefail; shopt -s inherit_errexit\n'
-                                'typeset scriptDir="${1}" metadataFile="${2}" pipelineLog="${3}"\n'
-                                + runTimed + '\n' + recover + '\nRecover\n')
+                    else:
+                        body = dispatch
                         command = ['bash', '-c', body, 'watcher-fixture', str(hostDir),
                                    str(case.meta), str(case.root / 'pipeline.log')]
-                    else:
-                        body = '''set -euxo pipefail; shopt -s inherit_errexit
-function exec () {
-    [ "$1" = "/usr/local/bin/${MOCK_EXTRACTOR_NAME}" ] || return 99
-    shift
-    command "${MOCK_EXTRACTOR}" "$@"
-}
-source "$1" "${@:2}"
-'''
-                        command = ['bash', '-c', body, 'container-fixture', str(entrypoint),
-                                   '--metadata', str(case.meta)]
-                        env.update(MODE='recover', EVIDENCE_DIR=str(case.root),
-                                   MOCK_EXTRACTOR=str(recovery), MOCK_EXTRACTOR_NAME=recovery.name)
                     result = subprocess.run(command, cwd=case.root, env=env,
                                             text=True, capture_output=True, timeout=10)
                     self.assertEqual(result.returncode, 1, result.stderr)
@@ -1651,11 +1514,9 @@ source "$1" "${@:2}"
                     self.assertNotIn('parameter null or not set', diagnostics)
                     if scenario == 'api-error':
                         self.assertIn('mock API unavailable', diagnostics)
-                    self.assertEqual((case.root / 'date-calls').read_text(), '-u +%s\n')
-                    self.assertEqual([call[0] for call in case.Calls()], ['get', 'delete', 'wait'])
-                    deletion = case.Calls()[1]
-                    self.assertRegex(deletion[3], r'^pod/guest-fs--ntfs--1792796000-[0-9]+$')
-                    case.AssertDeleted(count=1)
+                    self.assertEqual([call[0] for call in case.Calls()],
+                                     ['get'])
+                    self.assertFalse(case.VirtctlArgv())
                     self.assertFalse((case.root / 'helper-pod').exists())
                     self.assertFalse((case.out / 'guest-fs--crash-info.tgz').exists())
 

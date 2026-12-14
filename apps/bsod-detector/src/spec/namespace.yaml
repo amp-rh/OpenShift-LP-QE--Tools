@@ -1,3 +1,4 @@
+# Template for a disposable Windows test VM: render with envsubst before applying (see README.md here).
 apiVersion: v1
 kind: Namespace
 metadata:

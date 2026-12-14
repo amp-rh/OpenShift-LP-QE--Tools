@@ -1,3 +1,5 @@
+# Template: render with envsubst before applying (see README.md here). S3_SECRET_REF names a Secret you create
+# outside this repository (keys accessKeyId and secretKey); S3_IMAGE_URL is a non-sensitive object URL.
 apiVersion: cdi.kubevirt.io/v1beta1
 kind: DataVolume
 metadata:

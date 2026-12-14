@@ -1,27 +1,13 @@
+# Template for a disposable Windows test VM watched passively by the BSOD detector: render with envsubst before
+# applying (see README.md here). The root disk is the standalone DataVolume in dv.yaml. There is no cloud-init or other
+# first-boot script: the image must be a golden image prepared with src/scripts/guest/configure--OS.ps1.
 apiVersion: kubevirt.io/v1
 kind: VirtualMachine
 metadata:
   name: ${VM_NAME}
   namespace: ${NAMESPACE}
 spec:
-  dataVolumeTemplates:
-  - metadata:
-      annotations:
-        descheduler.alpha.kubernetes.io/evict: "true"
-      name: ${VM_NAME}-root-disk
-    spec:
-      pvc:
-        accessModes:
-        - ReadWriteOnce
-        storageClassName: ${STORAGE_CLASS}
-        volumeMode: Block
-        resources:
-          requests:
-            storage: ${STORAGE_SIZE}
-      source:
-        pvc:
-          name: ${SOURCE_DV}
-          namespace: ${NAMESPACE}
+  # Manual: the VM runs only when an operator starts it; preflight-rhov.sh requires runStrategy Manual.
   runStrategy: Manual
   template:
     metadata:
@@ -39,16 +25,11 @@ spec:
             disk:
               bus: virtio
             name: ${VM_NAME}-root-disk
-          - disk:
-              bus: virtio
-            name: cloudinitdisk
           interfaces:
           - masquerade: {}
             name: nic-0
-          # Declared statically (not hotplugged) so Windows can signal a BSOD to QEMU: this
-          # cluster's QEMU build (10.1.0) only has the ISA-bus pvpanic device (no pvpanic-pci),
-          # and ISA hotplug is unsupported on Q35 -- bsod-runner.sh's old runtime `device_add`
-          # attempt could never succeed either way, hence declaring it here instead.
+          # Declared statically so Windows can report a bug check to QEMU from boot on. bsod-runner.sh still tries a
+          # best-effort pvpanic-pci hot-add at run time, which not every QEMU build or machine type supports.
           panicDevices:
           - model: isa
         features:
@@ -62,14 +43,10 @@ spec:
         firmware:
           bootloader:
             efi:
-              secureBoot: false
-        # RAM is set via resources.requests.memory, not domain.memory.guest -- setting both to the
-        # same value left too little headroom for a VM with this many devices (16 PCIe root ports,
-        # 2x virtio-blk, virtio-net, virtio-scsi, balloon, EFI+SMM) and the pod got OOMKilled ~2
-        # minutes into an actual crash. With memory.guest absent, KubeVirt treats requests.memory
-        # as the guest's RAM size and computes its own overhead on top -- no limits.memory is set
-        # either, so there's no hard OOM ceiling. Verified safe across two real crash+memory-dump
-        # extraction cycles with this exact config.
+              # On by default (needs smm above). Not verified on a live cluster with the Windows golden image.
+              secureBoot: true
+        # Guest RAM comes from resources.requests.memory. memory.guest and limits.memory are deliberately unset, so
+        # KubeVirt adds its own pod overhead and there is no hard pod memory limit (see README.md here).
         resources:
           requests:
             memory: ${VM_MEMORY}
@@ -80,10 +57,3 @@ spec:
       - dataVolume:
           name: ${VM_NAME}-root-disk
         name: ${VM_NAME}-root-disk
-      - cloudInitNoCloud:
-          # Rendered content lives in cloudinit-secret.yaml -- inline userData has a 2048-byte
-          # limit that this script (registry tweaks + sconfig disable + SSH key import) exceeds.
-          # NB: the field is `secretRef`, not `userDataSecretRef`, despite its description text.
-          secretRef:
-            name: ${VM_NAME}-cloudinit
-        name: cloudinitdisk

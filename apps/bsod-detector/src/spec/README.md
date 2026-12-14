@@ -1,193 +1,136 @@
-# BSOD Detector Kubernetes Specifications
+# Test VM Manifests
 
-This directory contains reusable Kubernetes manifests for deploying the BSOD detector environment on KubeVirt/OpenShift.
+Templates for one disposable Windows test VM on OpenShift Virtualization (KubeVirt) that the BSOD detector watches
+passively: nothing here starts a crash, runs a first-boot script or adds remote access. Paths are relative to
+`apps/bsod-detector/`. No script in this repository applies these files; they are rendered with `envsubst` and applied
+by an operator.
+
+Adapted from the public manifests at
+[amp-rh/OpenShift-LP-QE--Tools@318c194](https://github.com/amp-rh/OpenShift-LP-QE--Tools/tree/318c19447b7df6f54d0d20bb980fdf0b8ea3f83e/apps/bsod-detector/src/spec).
+Changes from that source:
+- The cloud-init Secret and the VM's cloud-init disk are left out: there is no first-boot script and no SSH key
+  provisioning. Guest settings come from the golden image (see [Golden image](#golden-image)).
+- `dv.yaml` is the only definition of the root disk; the VM refers to it by name and has no `dataVolumeTemplates`.
+  The claim-adoption annotation is removed, so the clone never takes over an existing PVC of the same name.
+- Secure Boot is on by default.
+- Credentials are never handled here: the S3 Secret is created outside this repository.
 
 ## Files
 
-- **namespace.yaml** — Creates the `bsod-detector` namespace with pod security policies
-- **source-dv.yaml** — DataVolume that downloads Windows base image from S3
-- **dv.yaml** — DataVolume (CDI) for VM root disk cloning from source
-- **vm-spec.yaml** — VirtualMachine specification for Windows crash testing
-- **cloudinit-secret.yaml** — Secret holding the cloud-init script (crash-dump registry tweaks, SConfig disable, SSH key injection) referenced by `vm-spec.yaml`
+| File | Resource | Purpose |
+|---|---|---|
+| `namespace.yaml` | `Namespace` | The namespace, with Pod Security labels (`enforce: baseline`, `audit`/`warn: restricted`). |
+| `source-dv.yaml` | CDI `DataVolume` | Imports the Windows golden image (QCOW2) from S3 into a Block-mode PVC. |
+| `dv.yaml` | CDI `DataVolume` | The VM root disk: a CSI clone of the source DataVolume. |
+| `vm-spec.yaml` | KubeVirt `VirtualMachine` | The test VM: `runStrategy: Manual`, a static `isa` panic device, UEFI with Secure Boot, a masquerade pod network. |
 
 ## Prerequisites
 
-- KubeVirt installed on OpenShift cluster
-- CDI (Containerized Data Importer) for DataVolume support
-- OCS storage available with `ocs-storagecluster-ceph-rbd-virtualization` storage class (or update `STORAGE_CLASS` variable)
-- Access to AWS S3 credentials (stored in Bitwarden)
-- Namespace: You choose where to deploy (customize `NAMESPACE` variable — does not need to pre-exist)
+- OpenShift Virtualization (KubeVirt) whose `VirtualMachine` API has `domain.devices.panicDevices`, and CDI.
+- A storage class that provides Block-mode volumes and CSI cloning. The detector's preflight also requires a
+  VolumeSnapshot class whose driver matches this storage class's provisioner (default
+  `ocs-storagecluster-rbdplugin-snapclass`); see
+  [`../scripts/bsod-pipeline/README.md`](../scripts/bsod-pipeline/README.md).
+- A Windows golden image in an S3 bucket, prepared with `configure--OS.ps1` (see [Golden image](#golden-image)).
+- Least-privilege, read-only credentials for that image, provisioned by your organization and kept in a Secret in the
+  same namespace (see [S3 credentials](#s3-credentials)).
+- `oc`, `virtctl` and `envsubst` (gettext) on the host.
 
-## Source DataVolume (Base Windows Image)
+## Golden image
 
-The `source-dv.yaml` creates a DataVolume that downloads the Windows base image from S3. This is the template from which all VMs are cloned.
+These manifests do not configure the guest. Prepare the image once with
+[`../scripts/guest/configure--OS.ps1`](../scripts/guest/README.md) (crash-dump settings, page file, and optionally the
+VirtIO storage drivers and the QEMU guest agent) before you upload it to S3. The detector's preflight then checks these
+settings read-only with `validate-crash-settings.ps1` and stops if they do not match.
 
-**Key points:**
-- Downloads QCOW2 from S3 (not pre-existing on the cluster)
-- Takes 5-10 minutes to complete (shows as `Succeeded` when ready)
-- Once created, can be cloned to any namespace
-- S3 URL is parameterized via `${S3_IMAGE_URL}` for flexibility
-- Requires AWS S3 credentials in the `s3-credentials` Secret
+Secure Boot is enabled in `vm-spec.yaml`. Its compatibility with your Windows image has not been verified on a live
+cluster; check that the image boots with UEFI Secure Boot before relying on these templates.
 
-The source-dv must reach `Ready=True` status before cloning (dv.yaml) can proceed.
+## S3 credentials
 
-## Deployment
+Each organization provisions its own least-privilege, read-only credentials, scoped to the S3 image it needs (the object
+or its prefix), through its approved secret-management process. Keep them outside this repository, in a Kubernetes
+Secret in the namespace of the source DataVolume (`${NAMESPACE}`, where `source-dv.yaml` is created). CDI reads the
+keys `accessKeyId` and `secretKey`.
 
-### 1. Create S3 credentials Secret
+The templates reference only the Secret's name: `S3_SECRET_REF` fills `spec.source.s3.secretRef` in `source-dv.yaml`.
+Never put credential values in this repository, in `S3_IMAGE_URL` (only the image's object URL) or any other URL, or in
+guest cloud-init or user data (these templates attach none).
+
+Prefer letting your secret-management tooling create the Secret. To create it by hand, read each value from a file only
+you can read, never type it on the command line, and delete the files afterwards:
 
 ```bash
-# Using Bitwarden to retrieve AWS S3 credentials
-bw login
-
-# Extract read-write S3 credentials from Bitwarden
-AWS_CREDS=$(bw get item "AWS--IAMuser--S3vmImgWin--Chaos" | jq -r '.fields[] | select(.name=="cred.u-ieng--s3--vm-img--windows--rw") | .value | fromjson | "\(.AccKeyId)\n\(.AccKeySecret)"')
-AWS_ACCESS_KEY_ID=$(echo "$AWS_CREDS" | head -1)
-AWS_SECRET_ACCESS_KEY=$(echo "$AWS_CREDS" | tail -1)
-
-# Create your namespace (customize NAMESPACE from step 2 first)
-oc create namespace ${NAMESPACE} 2>/dev/null || true
-
-# Create the S3 credentials secret in your namespace
-oc create secret generic s3-credentials \
-  -n ${NAMESPACE} \
-  --from-literal=accessKey="${AWS_ACCESS_KEY_ID}" \
-  --from-literal=secretKey="${AWS_SECRET_ACCESS_KEY}" \
-  --dry-run=client -o yaml | oc apply -f -
+oc create secret generic "${S3_SECRET_REF}" -n "${NAMESPACE}" \
+  --from-file=accessKeyId=<path-to-access-key-id-file> --from-file=secretKey=<path-to-secret-key-file>
 ```
 
-### 2. Set environment variables
+## Variables
 
-**Customize these values for your deployment:**
+| Variable | Used in | Description |
+|---|---|---|
+| `NAMESPACE` | all | Namespace (a lowercase DNS label, as the detector requires). |
+| `VM_NAME` | `dv.yaml`, `vm-spec.yaml` | VM name (a lowercase DNS label); the root disk is `${VM_NAME}-root-disk`. |
+| `SOURCE_DV` | `source-dv.yaml`, `dv.yaml` | Name of the imported source DataVolume. |
+| `SOURCE_DV_SIZE` | `source-dv.yaml` | Size of the source volume, at least the image's virtual size. |
+| `STORAGE_SIZE` | `dv.yaml` | Size of the root disk, at least `SOURCE_DV_SIZE`. |
+| `STORAGE_CLASS` | `source-dv.yaml`, `dv.yaml` | Block-capable storage class with CSI clone support. |
+| `S3_IMAGE_URL` | `source-dv.yaml` | Object URL of the QCOW2 golden image (no credentials). |
+| `S3_SECRET_REF` | `source-dv.yaml` | Name of the Secret from [S3 credentials](#s3-credentials). |
+| `CPU_CORES`, `CPU_SOCKETS`, `CPU_THREADS` | `vm-spec.yaml` | vCPU topology; keep sockets and threads at `1` and put the vCPU count in cores. |
+| `VM_MEMORY` | `vm-spec.yaml` | Guest RAM, set as `resources.requests.memory`. |
+
+Example values (adjust to your cluster):
 
 ```bash
-# Cluster and namespace configuration (REQUIRED - choose your own namespace)
-export NAMESPACE=your-namespace  # e.g., bsod-detector, testing, qa-windows-vms
-export VM_NAME=win11-vm
-
-# DataVolume sizing (should be the same unless you want extra clone headroom)
-export DV_SIZE=200Gi  # Set this to your desired disk size
-export SOURCE_DV=win11-clone-dv
-export SOURCE_DV_SIZE=${DV_SIZE}
-export STORAGE_SIZE=${DV_SIZE}
-
-# S3 and credentials (REQUIRED - provide your own S3 bucket and image location)
-export S3_IMAGE_URL=https://your-org-bucket.s3.your-region.amazonaws.com/windows/win11-25H2-template.qcow2
+export NAMESPACE=bsod-detector VM_NAME=win-bsod-vm SOURCE_DV=win-golden-dv
+export SOURCE_DV_SIZE=200Gi STORAGE_SIZE=200Gi STORAGE_CLASS=ocs-storagecluster-ceph-rbd-virtualization
+export S3_IMAGE_URL='https://<bucket>.s3.<region>.amazonaws.com/<path>/windows-golden.qcow2'
 export S3_SECRET_REF=s3-credentials
-
-# Storage backend
-export STORAGE_CLASS=ocs-storagecluster-ceph-rbd-virtualization
-
-# VM compute sizing
-export CPU_CORES=8
-export CPU_SOCKETS=1
-export CPU_THREADS=1
-export VM_MEMORY=16Gi
-
-# SSH public key for cloud-init injection (REQUIRED for cloudinit-secret.yaml).
-# Built from $HOME so this works for any operator's own key under ~/.ssh, not a hardcoded path.
-export SSH_KEY_NAME=openshift-qe  # basename of your private key under ~/.ssh/ (without extension)
-export SSH_PUBLIC_KEY="$(ssh-keygen -y -f "${HOME}/.ssh/${SSH_KEY_NAME}.pem")"
+export CPU_CORES=8 CPU_SOCKETS=1 CPU_THREADS=1 VM_MEMORY=16Gi
+# Substitute only these names, so no other `$` text in a manifest is ever expanded.
+SPEC_VARS='${NAMESPACE} ${VM_NAME} ${SOURCE_DV} ${SOURCE_DV_SIZE} ${STORAGE_SIZE} ${STORAGE_CLASS}'
+SPEC_VARS+=' ${S3_IMAGE_URL} ${S3_SECRET_REF} ${CPU_CORES} ${CPU_SOCKETS} ${CPU_THREADS} ${VM_MEMORY}'
 ```
 
-**Size guidance:**
-- Windows 11 base requires ~40-50 GB minimum
-- 100-150 GB recommended for crash dumps and test data
-- Adjust `DV_SIZE` based on your storage availability and retention needs
+Sizing notes:
+- Guest RAM is also the size of a full memory dump that the detector downloads after a crash, so larger values mean
+  longer captures and more evidence storage. About 2 GiB per vCPU (for example 16Gi for 8 cores) is a reasonable start.
+- `limits.memory` and `memory.guest` are deliberately unset: KubeVirt adds its own pod overhead on top of the request
+  and there is no hard pod memory limit. The source template notes that a hard limit got the VM Pod OOM-killed while a
+  crash-time memory dump was written. Account for this in namespace quotas.
 
-**CPU sizing guidance (`CPU_CORES` / `CPU_SOCKETS` / `CPU_THREADS`):**
-- Keep `CPU_SOCKETS=1` and `CPU_THREADS=1`, and put your full vCPU count into `CPU_CORES`. Multiple sockets imply a NUMA topology the guest will try to schedule around with no real NUMA hardware backing it, and SMT/thread emulation can make some workloads mis-measure available performance — neither helps a Windows guest here.
-- 8 cores (the default) is comfortable for Windows 11 plus the crash-dump/extraction tooling; 4 cores is a workable minimum if cluster CPU is scarce.
+## Apply
 
-**Memory sizing guidance (`VM_MEMORY`):**
-- Windows 11 itself needs 4 GB minimum, 8 GB+ for a responsive desktop session.
-- Rule of thumb for this pipeline: **~2 GB of RAM per vCPU core** (the default `16Gi` / `8` cores follows this ratio).
-- The bigger trade-off is specific to crash-dump capture: a full memory dump is the same size as `VM_MEMORY` — a 16Gi VM produces a ~16GiB dump that then has to be extracted and downloaded (`virtctl vmexport download`) every single run. Larger RAM means a larger, slower, less reliable dump transfer; smaller RAM means faster, more reliable runs at the cost of less realistic memory pressure. Size down if you're hitting download reliability issues and don't need a large working set to reproduce your crash scenario.
-
-### 3. Dry-run (validate before applying)
+Run from `apps/bsod-detector/src/spec/`, in this order:
 
 ```bash
-envsubst < namespace.yaml | oc apply --dry-run=client -f -
-envsubst < source-dv.yaml | oc apply --dry-run=client -f -
-envsubst < dv.yaml | oc apply --dry-run=client -f -
-envsubst < cloudinit-secret.yaml | oc apply --dry-run=client -f -
-envsubst < vm-spec.yaml | oc apply --dry-run=client -f -
+envsubst "${SPEC_VARS}" < namespace.yaml | oc apply -f -
+# Create the S3 Secret now (see "S3 credentials").
+envsubst "${SPEC_VARS}" < source-dv.yaml | oc apply -f -
+oc wait --for=condition=Ready=True "dv/${SOURCE_DV}" -n "${NAMESPACE}" --timeout=15m
+envsubst "${SPEC_VARS}" < dv.yaml | oc apply -f -
+oc wait --for=condition=Ready=True "dv/${VM_NAME}-root-disk" -n "${NAMESPACE}" --timeout=15m
+envsubst "${SPEC_VARS}" < vm-spec.yaml | oc apply -f -
 ```
 
-### 4. Apply resources
+Add `--dry-run=server` to an `oc apply` to have the cluster validate a rendered manifest without creating it.
+
+The VM is created stopped. Start it without changing its run strategy, which must stay `Manual` for the detector's
+preflight:
 
 ```bash
-# Apply in order: namespace → source-dv → dv → vm
-envsubst < namespace.yaml | oc apply -f -
-envsubst < source-dv.yaml | oc apply -f -
-
-# Wait for source DV to import (can take 5-10 minutes)
-oc wait --for=condition=Ready=True dv/${SOURCE_DV} -n ${NAMESPACE} --timeout=15m
-
-# Then clone and deploy VM
-envsubst < dv.yaml | oc apply -f -
-envsubst < cloudinit-secret.yaml | oc apply -f -
-envsubst < vm-spec.yaml | oc apply -f -
+virtctl start "${VM_NAME}" -n "${NAMESPACE}"
 ```
 
-### 5. Verify deployment
-
-```bash
-# Check namespace
-oc get ns ${NAMESPACE}
-
-# Check DataVolume
-oc get dv -n ${NAMESPACE}
-
-# Check VirtualMachine
-oc get vm -n ${NAMESPACE}
-
-# Watch source-dv import progress
-oc describe dv ${SOURCE_DV} -n ${NAMESPACE}
-
-# Start the VM (once cloning completes)
-oc patch vm ${VM_NAME} -n ${NAMESPACE} --type merge -p '{"spec":{"runStrategy":"Always"}}'
-```
-
-## Configuration Variables
-
-| Variable | Description | Notes |
-|----------|-------------|-------|
-| `NAMESPACE` | Kubernetes namespace for all resources | **User-configurable** — e.g., `testing`, `qa-windows`, `bsod-detector` |
-| `VM_NAME` | Virtual machine name | Default: `win11-vm` |
-| `DV_SIZE` | Disk size (source & clone) | **User-configurable** — Windows 11 needs 100-200 GB |
-| `SOURCE_DV` | Source DataVolume name | Default: `win11-clone-dv` |
-| `SOURCE_DV_SIZE` | Source DV size | Should match `${DV_SIZE}` |
-| `STORAGE_SIZE` | Clone VM disk size | Should match `${DV_SIZE}` |
-| `S3_IMAGE_URL` | Windows QCOW2 image URL | Update if using different S3 bucket |
-| `S3_SECRET_REF` | S3 credentials Secret name | Default: `s3-credentials` |
-| `STORAGE_CLASS` | Kubernetes storage class | Default: `ocs-storagecluster-ceph-rbd-virtualization` |
-| `CPU_CORES` | VM vCPU core count | **User-configurable** — Default: `8` |
-| `CPU_SOCKETS` | VM CPU socket count | Default: `1` — see CPU sizing guidance below |
-| `CPU_THREADS` | VM threads per core | Default: `1` — see CPU sizing guidance below |
-| `VM_MEMORY` | VM RAM via `resources.requests.memory` (no hard limit set) | **User-configurable** — Default: `16Gi` — see memory sizing guidance below |
-| `SSH_KEY_NAME` | Basename of your private key under `~/.ssh/` | **User-configurable** — e.g., `openshift-qe`, `id_ed25519` |
-| `SSH_PUBLIC_KEY` | Public key injected into the guest via cloud-init | Derived from `${HOME}/.ssh/${SSH_KEY_NAME}.pem` — never hardcode a real key in these files |
-
-## VM Features
-
-- **CPU**: 8 cores, 1 socket, 1 thread
-- **Memory**: `resources.requests.memory: 16Gi`, no `limits.memory` set (no hard OOM ceiling — KubeVirt computes its own pod overhead on top of the request; see the comment in `vm-spec.yaml`)
-- **Storage**: 200 GB virtio block device (size set via `${STORAGE_SIZE}`)
-- **Network**: Pod network via masquerade
-- **Firmware**: UEFI, Secure Boot disabled (`secureBoot: false`)
-- **Crash reporting**: static `panicDevices: [{model: isa}]` so Windows can signal a BSOD to QEMU — declared at boot time, not hot-added, since this is not supported on every cluster's QEMU build/machine type
-- **Hypervisor Features**: Hyper-V enlightenments (relaxed, vapic, spinlocks), ACPI
-- **Cloud-Init**: Crash dump configuration, registry settings, SConfig disable, SSH key injection
-
-## Credential Management
-
-### SSH Keys
-
-The SSH public key is injected via cloud-init, not a separate `accessCredentials` Secret. `cloudinit-secret.yaml` bakes `${SSH_PUBLIC_KEY}` into the guest's `administrators_authorized_keys` and `Administrator\.ssh\authorized_keys` at first boot (see step 2 above for deriving `SSH_PUBLIC_KEY` from your own key under `~/.ssh/`). Never commit a real public key value into these templates — always leave it as the `${SSH_PUBLIC_KEY}` placeholder.
+Then run the detector against it as described in
+[`../scripts/bsod-pipeline/README.md`](../scripts/bsod-pipeline/README.md), with `BSOD_DET__NAMESPACE` and
+`BSOD_DET__VM__NAME` set to the same names.
 
 ## Notes
 
-- VM runs in `Manual` mode — start it explicitly with `oc patch` or `oc create vmi`
-- Cloud-init runs at first boot to disable AutoReboot and SConfig
-- Storage cloning uses OCS CSI snapshots (fast, namespace-local)
-- All resources are namespace-scoped — no cluster-wide dependencies
+- All resources are namespaced; nothing here is cluster-scoped except the Namespace itself.
+- The VM uses the pod network through masquerade and has no other network or remote-access configuration.
+- The panic device lets Windows report a bug check to QEMU. `bsod-runner.sh` additionally tries a best-effort
+  `pvpanic-pci` hot-add at run time, which some QEMU builds or machine types reject; that failure is not fatal.
+- These templates have not been applied to a live cluster as part of this change.

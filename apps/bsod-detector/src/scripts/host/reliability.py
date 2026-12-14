@@ -15,6 +15,7 @@ Details: apps/bsod-detector/src/scripts/host/README.md
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -24,7 +25,7 @@ import sys
 import tarfile
 import xml.etree.ElementTree as ET
 import zlib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 def Emit(value: dict, exitCode: int = 0) -> None:
@@ -266,21 +267,79 @@ def ValidateMemoryTargz(path: Path) -> tuple[bool, str]:
         return False, 'tar.gz-corrupt'
 
 
+# A PAGEDU64 header occupies the first 0x2000 bytes; a shorter file is a truncated dump.
+DUMP_HEADER_SIZE = 0x2000
+
+
 def ValidateDump(path: Path) -> tuple[bool, str]:
-    '''Validate MEMORY.DMP: check for Windows full memory dump PAGEDU64 signature.'''
+    '''Validate MEMORY.DMP: PAGEDU64 signature and at least a complete dump header.'''
     try:
-        with path.open('rb') as f:
-            header = f.read(8)
-        if header == b'PAGEDU64':
-            return True, 'dump'
-        return False, 'dump[invalid-signature]'
-    except (OSError, IOError):
+        with path.open('rb') as stream:
+            header = stream.read(8)
+        if header != b'PAGEDU64':
+            return False, 'dump[invalid-signature]'
+        if path.stat().st_size < DUMP_HEADER_SIZE:
+            return False, 'dump[truncated]'
+        return True, 'dump'
+    except OSError:
         return False, 'dump[unreadable]'
 
 
 def ValidateEvtx(data: bytes) -> bool:
     '''Check EVTX magic only — crash-consistent snapshots may have FileFlags=1 at 0x78.'''
     return len(data) >= 4096 and data.startswith(b'ElfFile\x00')
+
+
+# The archive the offline extraction (extract--guest-os--crash-info.sh) writes for the Windows partition, as
+#   guest-fs--crash-info--<partition>.tgz, and the regular files it must hold, keyed by their path inside it with the
+#   signature their content must start with (the raw page file copy has none). The keys are the extractor's fileArr
+#   destinations; test--artifacts.py keeps the two equal.
+EXTRACTION_ARCHIVE_PREFIX = 'guest-fs--crash-info--'
+EXTRACTION_ARCHIVE_MEMBERS = {
+    'MEMORY.DMP': b'',
+    'Windows/System32/winevt/Logs/System.evtx': b'ElfFile\x00',
+    'Windows/System32/winevt/Logs/Application.evtx': b'ElfFile\x00',
+}
+EXTRACTION_ARCHIVE_MAX_MEMBERS = 10000
+
+
+def ValidateExtractionArchive(path: Path) -> tuple[bool, str]:
+    '''
+    Check the extraction archive in one streaming, read-only pass; nothing is extracted. It must be a complete gzip
+    stream (its trailing CRC and length are verified) holding a tar of at most EXTRACTION_ARCHIVE_MAX_MEMBERS plain
+    relative files and directories (no absolute or parent paths, links or device nodes) with every
+    EXTRACTION_ARCHIVE_MEMBERS file, non-empty and starting with its signature. Any other result, including a truncated
+    or partial archive, is invalid.
+    '''
+    found: set[str] = set()
+    try:
+        with gzip.open(path, 'rb') as compressed, tarfile.open(fileobj=compressed, mode='r|') as archive:
+            for (count, member) in enumerate(archive, 1):
+                if count > EXTRACTION_ARCHIVE_MAX_MEMBERS:
+                    return False, 'archive[too-many-members]'
+                parts = PurePosixPath(member.name).parts
+                if member.name.startswith('/') or '..' in parts:
+                    return False, 'archive[unsafe-path]'
+                if not (member.isfile() or member.isdir()):
+                    return False, 'archive[unsupported-member]'
+                name = '/'.join(part for part in parts if part != '.')
+                signature = EXTRACTION_ARCHIVE_MEMBERS.get(name)
+                if signature is None or not member.isfile() or member.size <= 0:
+                    continue
+                # Only the member's first bytes are read, in memory, while the stream passes over it.
+                stream = archive.extractfile(member)
+                if stream is None or stream.read(len(signature)) != signature:
+                    return False, 'archive[bad-member-signature]'
+                found.add(name)
+            # The tar scan can stop at the end-of-archive marker; reading the rest of the gzip stream makes the gzip
+            # module verify its trailing CRC and length, so a truncated or corrupt stream is caught.
+            while compressed.read(1 << 20):
+                pass
+    except (tarfile.TarError, OSError, EOFError, zlib.error):
+        return False, 'archive[corrupt]'
+    if found != set(EXTRACTION_ARCHIVE_MEMBERS):
+        return False, 'archive[incomplete]'
+    return True, 'archive'
 
 
 def ArtifactType(path: Path, requested: str) -> tuple[bool, str]:
@@ -299,6 +358,8 @@ def ArtifactType(path: Path, requested: str) -> tuple[bool, str]:
         return ValidateEvtx(data), 'evtx'
     if requested == 'dump':
         return ValidateDump(path)
+    if requested == 'archive':
+        return ValidateExtractionArchive(path)
     if requested == 'json':
         try:
             json.loads(path.read_text(encoding='utf-8'))
@@ -340,6 +401,8 @@ def Classify(path: Path) -> str | None:
     name = path.name.lower()
     if name == 'checksums.sha256':
         return 'checksums'
+    if name.startswith(EXTRACTION_ARCHIVE_PREFIX) and name.endswith('.tgz'):
+        return 'archive'
     if name.endswith('.png') and 'screenshot' in name:
         return 'screenshot'
     if (name.endswith('.elf') or name.endswith('.elf.tar.gz')) and 'memory' in name:
@@ -355,24 +418,22 @@ def Classify(path: Path) -> str | None:
     return None
 
 
+# Only kinds a real run produces are required. The watcher's summary needs the offline extraction's archive, which holds
+#   System.evtx and Application.evtx (they are not loose files) and is checked without extracting it. `evtx` and
+#   `checksums` are not required: nothing in the pipeline writes checksums.sha256 (each artifact entry records its own
+#   sha256), and a manifest that is present is still verified. A dump is not required either (KVM pagefile / VirtIO
+#   Balloon).
 REQUIRED_TYPES = {
-    # 'evtx' and 'checksums' dropped here: the offline recovery path bundles System.evtx/
-    # Application.evtx inside guest-fs--crash-info--*.tgz rather than leaving them as loose
-    # top-level files, and nothing in the pipeline ever writes a standalone checksums.sha256
-    # manifest (per-artifact sha256 values are already recorded inline in each artifact's own
-    # entry below) -- as written, both requirements could never be satisfied by a real run,
-    # so every natural-rhov/rhov-snapshot-recovery summary reported ok: false unconditionally.
-    'natural-rhov': {'screenshot', 'memory', 'log', 'json'},
-    'intentional-rhov': {'screenshot', 'memory', 'log', 'json'},
+    'natural-rhov': {'screenshot', 'memory', 'log', 'json', 'archive'},
     'rhov-snapshot-recovery': {'memory', 'json'},
     'fixture': {'screenshot', 'memory', 'evtx', 'log'},
 }
 
-# parse-dump-header.json and events.json: both obsolete, from tooling the pipeline no longer
-# runs. Nothing writes either file anymore, so requiring them also made ok: false unconditional.
+# No stage result file is required or interpreted: events.json and parse-dump-header.json come from tooling the
+#   pipeline no longer runs. A copy an older run left behind is inventoried and checksummed like any other JSON
+#   artifact.
 REQUIRED_RESULT_FILES = {
     'natural-rhov': set(),
-    'intentional-rhov': set(),
     'rhov-snapshot-recovery': set(),
 }
 
@@ -578,7 +639,7 @@ def BuildParser() -> argparse.ArgumentParser:
     artifact = commands.add_parser('validate-artifact')
     artifact.add_argument(
         '--type',
-        choices=['screenshot', 'memory', 'dump', 'evtx', 'json', 'log'],
+        choices=['screenshot', 'memory', 'dump', 'evtx', 'json', 'log', 'archive'],
         required=True,
     )
     artifact.add_argument('--path', required=True)

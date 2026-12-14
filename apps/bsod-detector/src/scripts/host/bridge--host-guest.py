@@ -5,56 +5,115 @@ qemu-guest-agent.
 
 Every agent command runs in the virt-launcher Pod's compute container as
     oc -n <ns> exec <virt-launcher-pod> -c compute -- \\
-        virsh qemu-agent-command <ns>_<vm> '<qmp-json>'
+        virsh qemu-agent-command --timeout <s> <ns>_<vm> '<qmp-json>'
 so no SSH, guest network access or guest credentials are needed; guest-exec
 runs with the agent service's privileges (`nt authority\\system` on Windows).
 
 USAGE
+    bridge--host-guest.py -h | --help
+        Print this text.
     bridge--host-guest.py ping
         Agent liveness check; prints the reply ({}).
     bridge--host-guest.py exec <program> [args...]
         Run, poll up to 600s for exit, relay output and exit code.
-    bridge--host-guest.py exec-crash <program> [args...]
-        Launch a crash trigger; agent loss after launch = success.
     bridge--host-guest.py put <localPath> <guestPath>
         Upload a file.
     bridge--host-guest.py psfile <local.ps1> [args...]
     bridge--host-guest.py psfile <local.ps1>
             [--companion <localPath> <guestPath>]... [-- args...]
-        Upload a PowerShell script to C:\\Windows\\Temp and run it.
+        Upload a PowerShell script to C:\\Windows\\Temp and run it under
+        the guest's configured execution policy (no override).
 
 TARGET
     BSOD_DET__NS, BSOD_DET__VM__NAME, BSOD_DET__POD__NAME
-        All three must be set to the actual target: its Namespace,
-        VirtualMachine name and running virt-launcher Pod. A missing one
-        raises KeyError; nothing is discovered or looked up. The libvirt
-        domain is always '<ns>_<vm>'.
+        The actual target: its Namespace, VirtualMachine name and running
+        virt-launcher Pod. Each must be set, non-empty and a lower-case
+        Kubernetes (DNS-1123) name; nothing is discovered or looked up. The
+        libvirt domain is always '<ns>_<vm>'.
+    BSOD_DET__NAMESPACE
+        Accepted in place of BSOD_DET__NS (preflight-rhov.sh exports this
+        name and bsod-runner.sh reads it); if both are set they must match.
+    BSOD_DET__DOMAIN__NAME
+        Optional; if set and non-empty it must equal '<ns>_<vm>'.
+    A missing, empty, malformed or inconsistent setting is reported as one
+    `bridge--host-guest: <reason>` line (exit 1) before any `oc` call. The
+    target is read once per run and reused for every agent command in it.
 
-ENVIRONMENT
-    BSOD_TRIGGER_CONFIRM_TIMEOUT
-        The exec-crash confirmation window in seconds (default 45).
+CALLERS
+    bsod-watcher.sh runs this file for its arming and watch pings.
+    preflight-rhov.sh runs this file for every guest call: the agent ping,
+    the crash-settings validation and its fixed read-only checks. psfile
+    adds no execution-policy override: a guest policy that blocks the
+    script fails psfile with PowerShell's exit code, while the bridge's own
+    errors carry the `bridge--host-guest:` prefix.
 
 EXIT STATUS
-    The exec, exec-crash and psfile subcommands exit with the low 8 bits of
-    the guest exit code (256 becomes 0). Otherwise: 0 success (exec-crash:
-    the expected agent loss), 1 error (e.g. missing target setting, agent or
-    transport failure), 2 usage or unknown command (other than a missing
-    subcommand or argument, only reported once the TARGET settings are set),
-    124 not exited in time, 125 no exit code.
+    The exec and psfile subcommands exit with the low 8 bits of the guest
+    exit code (256 becomes 0). Otherwise: 0 success (and -h), 1 error
+    (target setting, local file, agent or transport failure, or an agent
+    reply without the expected fields, reported as
+    `bridge--host-guest: <reason>`), 2 usage or unknown command (reported
+    before the TARGET settings are read), 124 not exited in time, 125 no
+    exit code.
 '''
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 from typing import Any, Optional
+
+# Longest error reason Main() reports, in characters.
+errorLimit = 500
 
 
 def Log(message: str) -> None:
     '''Write one diagnostic line to STDERR, keeping STDOUT for results.'''
     # STDERR is line-buffered on Python 3.9+, so the line is not held back.
     print(message, file=sys.stderr)
+
+
+class TargetError(ValueError):
+    '''A missing, empty, malformed or inconsistent TARGET setting.'''
+
+
+def ReadTargetSetting(*keys: str) -> str:
+    '''
+    Return the value of the first of the environment `keys` (the rest are
+    accepted aliases).
+
+    Raises TargetError if none of the keys is set, a set one is empty, or
+    set ones differ.
+    '''
+    found = {key: os.environ[key] for key in keys if (key in os.environ)}
+    if not found:
+        raise TargetError(f'{" or ".join(keys)} is not set.')
+    for (key, value) in found.items():
+        if not value:
+            raise TargetError(f'{key} is empty.')
+    if (len(set(found.values())) > 1):
+        raise TargetError(f'{" and ".join(found)} differ.')
+    return next(iter(found.values()))
+
+
+def CheckTargetName(value: str, label: str, isDNSlabel: bool = False) -> str:
+    '''
+    Return `value` if it is a lower-case DNS-1123 subdomain (at most 253
+    characters) or, with `isDNSlabel`, label (at most 63); raise TargetError
+    naming `label` otherwise.
+
+    Such a name has no '_', so the '<ns>_<vm>' domain stays unambiguous, and
+    cannot start with '-', so `oc` never reads it as an option.
+    '''
+    dnsLabel = '[a-z0-9]([-a-z0-9]*[a-z0-9])?'
+    (pattern, maxLength) = (
+        (dnsLabel, 63) if isDNSlabel else (rf'{dnsLabel}(\.{dnsLabel})*', 253)
+    )
+    if ((len(value) > maxLength) or (re.fullmatch(pattern, value) is None)):
+        raise TargetError(f'The {label} {value!r} is not a Kubernetes name.')
+    return value
 
 
 def ExitedResult(
@@ -92,16 +151,38 @@ class GuestAgent:
         podName: Optional[str] = None,
     ) -> None:
         '''
-        Take each target field from its argument if truthy, else from its
-        BSOD_DET__* key in `os.environ`, read here (see TARGET in the module
-        docstring).
+        Take the whole target from the three arguments, or, when none is
+        given, from the BSOD_DET__* keys in `os.environ`, read here (see
+        TARGET in the module docstring); derive the libvirt domain
+        '<ns>_<vm>'.
 
-        Raises KeyError for the first such key that is not set; an omitted,
-        None or `''` argument needs its key.
+        Raises TargetError if only some arguments are given or for the first
+        missing, empty, malformed or inconsistent field. Arguments never mix
+        with the environment, whose BSOD_DET__DOMAIN__NAME then describes
+        some other target and is not checked.
         '''
-        self.ns = ns or os.environ['BSOD_DET__NS']
-        self.vmName = vmName or os.environ['BSOD_DET__VM__NAME']
-        self.podName = podName or os.environ['BSOD_DET__POD__NAME']
+        arguments = (ns, vmName, podName)
+        if (any(arguments) and not all(arguments)):
+            raise TargetError(
+                'Give all of the Namespace, VM name and virt-launcher Pod '
+                'name, or none of them.'
+            )
+        if all(arguments):
+            callerDomain = ''
+        else:
+            ns = ReadTargetSetting('BSOD_DET__NS', 'BSOD_DET__NAMESPACE')
+            vmName = ReadTargetSetting('BSOD_DET__VM__NAME')
+            podName = ReadTargetSetting('BSOD_DET__POD__NAME')
+            callerDomain = os.environ.get('BSOD_DET__DOMAIN__NAME', '')
+        self.ns = CheckTargetName(ns, 'Namespace', isDNSlabel=True)
+        self.vmName = CheckTargetName(vmName, 'VM name')
+        self.podName = CheckTargetName(podName, 'virt-launcher Pod name')
+        self.domain = f'{self.ns}_{self.vmName}'
+        if (callerDomain and (callerDomain != self.domain)):
+            raise TargetError(
+                f'BSOD_DET__DOMAIN__NAME {callerDomain!r} is not the target '
+                f'domain {self.domain!r}.'
+            )
 
     def SendCommand(
         self,
@@ -122,7 +203,7 @@ class GuestAgent:
                     'oc', '-n', self.ns,
                     'exec', self.podName, '-c', 'compute', '--',
                     'virsh', 'qemu-agent-command', '--timeout', str(timeout),
-                    f'{self.ns}_{self.vmName}', json.dumps(qmpCommand),
+                    self.domain, json.dumps(qmpCommand),
                 ],
                 capture_output=True,
                 timeout=processTimeout,
@@ -130,8 +211,10 @@ class GuestAgent:
                 text=True,
             )
         except subprocess.TimeoutExpired as err:
+            # The exception text repeats the whole argv (up to 85 KiB).
             raise RuntimeError(
-                f'The `oc exec` timed out after {processTimeout}s: {err}'
+                f'The `oc exec` of {qmpCommand["execute"]} timed out after '
+                f'{processTimeout}s.'
             ) from err
         except Exception as err:
             raise RuntimeError(f'The `oc exec` failed: {err}') from err
@@ -151,20 +234,36 @@ class GuestAgent:
             ) from err
 
     def LaunchProgram(self, path: str, args: list[str], timeout: int) -> int:
-        '''Start a guest program with captured output; return its guest PID.'''
+        '''
+        Start a guest program with captured output; return its guest PID.
+
+        Raises RuntimeError if the reply has no integer `pid`.
+        '''
         arguments = {'path': path, 'arg': args, 'capture-output': True}
         launched = self.SendCommand(
             {'execute': 'guest-exec', 'arguments': arguments},
             timeout=timeout,
         )
-        return int(launched['pid'])
+        pid = launched.get('pid') if isinstance(launched, dict) else None
+        if ((not isinstance(pid, int)) or isinstance(pid, bool)):
+            raise RuntimeError(
+                f'The `guest-exec` reply has no pid: {launched}'
+            )
+        return pid
 
     def GetExecStatus(self, pid: int, timeout: int) -> dict[str, Any]:
-        '''Return the raw guest-exec-status reply for a guest PID.'''
-        status: dict[str, Any] = self.SendCommand(
+        '''
+        Return the guest-exec-status reply for a guest PID; raise
+        RuntimeError if it is not a JSON object.
+        '''
+        status = self.SendCommand(
             {'execute': 'guest-exec-status', 'arguments': {'pid': pid}},
             timeout=timeout,
         )
+        if not isinstance(status, dict):
+            raise RuntimeError(
+                f'The `guest-exec-status` reply is not an object: {status}'
+            )
         return status
 
     def GuestExec(
@@ -200,38 +299,6 @@ class GuestAgent:
             'pid': pid,
             'timeout': True,
             'message': f'Waited {pollTimeout}s without exit.',
-        }
-
-    def GuestExecCrash(
-        self,
-        path: str,
-        args: list[str],
-        pollTimeout: int = 45,
-    ) -> dict[str, Any]:
-        '''
-        Launch a crash-inducing guest program and report how it ended.
-
-        A launch failure is raised and is never reported as a crash. After
-        the launch is acknowledged, any agent error is the crash signal and
-        returns {'pid', 'disconnected': True, 'message'}; otherwise
-        ExitedResult() or a timeout record.
-        '''
-        pid = self.LaunchProgram(path, args, timeout=20)
-        deadline = time.monotonic() + pollTimeout
-        while (time.monotonic() < deadline):
-            try:
-                status = self.GetExecStatus(pid, timeout=5)
-            except RuntimeError as err:
-                return {'pid': pid, 'disconnected': True, 'message': str(err)}
-            if status.get('exited'):
-                return ExitedResult(pid, status)
-            time.sleep(1)
-        return {
-            'pid': pid,
-            'timeout': True,
-            'message': (
-                f'Crash command remained observable for {pollTimeout}s.'
-            ),
         }
 
     def GuestPut(self, localPath: str, guestPath: str) -> int:
@@ -331,53 +398,23 @@ def ParsePSfileArgs(
     return (companions, [])
 
 
-def Main(argv: list[str]) -> int:
+def RunSubCmd(
+    guestAgent: GuestAgent,
+    argv: list[str],
+    psfileArgs: tuple[list[tuple[str, str]], list[str]],
+) -> int:
     '''
-    Run one subcommand and return its exit status (see EXIT STATUS in the
-    module docstring).
-
-    The `argv` includes the program name. Usage errors and unknown commands
-    return 2 before any `oc` call. Each call builds its own GuestAgent, so no
-    target state outlives the call. The GuestAgent is built after the
-    argument-count check, so a missing target setting raises KeyError before
-    an unknown command or malformed psfile companions are reported.
+    Run the already validated subcommand `argv[1]` against `guestAgent` and
+    return its exit status; `psfileArgs` is ParsePSfileArgs() of a psfile's
+    arguments.
     '''
-    if (len(argv) < 2):
-        print(__doc__)
-        return 2
     subCmd = argv[1]
-    # subCmd -> (argCount, argText); others default to (0, ''): ping needs
-    # none and unknown commands reach 'Unknown cmd' below.
-    requiredArgs = {
-        'exec': (1, 'a program'),
-        'exec-crash': (1, 'a program'),
-        'put': (2, 'a local path and a guest path'),
-        'psfile': (1, 'a local PowerShell file'),
-    }
-    (argCount, argText) = requiredArgs.get(subCmd, (0, ''))
-    if (len(argv) < (2 + argCount)):
-        Log(f'The `{subCmd}` requires {argText}.')
-        return 2
-    guestAgent = GuestAgent()
     if (subCmd == 'ping'):
         pingCommand = {'execute': 'guest-ping'}
         print(guestAgent.SendCommand(pingCommand, timeout=10))
         return 0
     if (subCmd == 'exec'):
         return PrintExecResult(guestAgent.GuestExec(argv[2], argv[3:]))
-    if (subCmd == 'exec-crash'):
-        confirmTimeout = int(
-            os.environ.get('BSOD_TRIGGER_CONFIRM_TIMEOUT', '45')
-        )
-        result = guestAgent.GuestExecCrash(
-            argv[2],
-            argv[3:],
-            pollTimeout=confirmTimeout,
-        )
-        if result.get('disconnected'):
-            print(json.dumps(result, sort_keys=True))
-            return 0
-        return PrintExecResult(result)
     if (subCmd == 'put'):
         fileSize = guestAgent.GuestPut(argv[2], argv[3])
         print(f'Wrote {fileSize} bytes: {argv[3]}')
@@ -388,23 +425,71 @@ def Main(argv: list[str]) -> int:
         localPath = argv[2]
         scriptName = localPath.replace('\\', '/').split('/')[-1]
         guestPath = 'C:\\Windows\\Temp\\' + scriptName
-        try: (companions, psArgs) = ParsePSfileArgs(argv[3:])
-        except ValueError as err:
-            Log(str(err))
-            return 2
+        (companions, psArgs) = psfileArgs
         uploads = [(localPath, guestPath), *companions]
         for (uploadLocal, uploadGuest) in uploads:
             uploadSize = guestAgent.GuestPut(uploadLocal, uploadGuest)
             Log(f'Uploaded {uploadSize} bytes: {uploadGuest}')
-        psCommand = [
-            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', guestPath,
-            *psArgs,
-        ]
+        # No -ExecutionPolicy: the guest's configured policy applies, and a
+        #   script it blocks fails like any other guest command.
+        psCommand = ['-NoProfile', '-File', guestPath, *psArgs]
         return PrintExecResult(
             guestAgent.GuestExec('powershell.exe', psCommand)
         )
-    print('Unknown cmd:', subCmd)
-    return 2
+    raise ValueError(f'Unsupported subcommand: {subCmd}')
+
+
+def Main(argv: list[str]) -> int:
+    '''
+    Run one subcommand and return its exit status (see EXIT STATUS in the
+    module docstring).
+
+    The `argv` includes the program name. Help, usage errors, unknown
+    commands and malformed psfile companions return before the TARGET
+    settings are read and before any `oc` call. Each call builds its own
+    GuestAgent, so no target state outlives the call. A TargetError, an agent
+    or transport RuntimeError, a local file OSError and any other ValueError
+    are reported as one `bridge--host-guest: <reason>` line (whitespace
+    collapsed, at most errorLimit characters) and return 1; other exceptions
+    propagate.
+    '''
+    if (len(argv) < 2):
+        print(__doc__)
+        return 2
+    subCmd = argv[1]
+    if (subCmd in {'-h', '--help'}):
+        print(__doc__)
+        return 0
+    # subCmd -> (argCount, argText) for every supported subcommand.
+    requiredArgs = {
+        'ping': (0, ''),
+        'exec': (1, 'a program'),
+        'put': (2, 'a local path and a guest path'),
+        'psfile': (1, 'a local PowerShell file'),
+    }
+    if (subCmd not in requiredArgs):
+        Log(f'Unknown cmd: {subCmd}')
+        return 2
+    (argCount, argText) = requiredArgs[subCmd]
+    if (len(argv) < (2 + argCount)):
+        Log(f'The `{subCmd}` requires {argText}.')
+        return 2
+    psfileArgs: tuple[list[tuple[str, str]], list[str]] = ([], [])
+    if (subCmd == 'psfile'):
+        try: psfileArgs = ParsePSfileArgs(argv[3:])
+        except ValueError as err:
+            Log(str(err))
+            return 2
+    try:
+        return RunSubCmd(GuestAgent(), argv, psfileArgs)
+    except (RuntimeError, OSError, ValueError) as err:
+        # TargetError is a ValueError. One line, at most errorLimit
+        #   characters, even for multi-line or very long `oc`/`virsh` output.
+        reason = ' '.join(str(err).split())
+        if (len(reason) > errorLimit):
+            reason = reason[:(errorLimit - 3)] + '...'
+        Log(f'bridge--host-guest: {reason}')
+        return 1
 
 
 if (__name__ == '__main__'):
