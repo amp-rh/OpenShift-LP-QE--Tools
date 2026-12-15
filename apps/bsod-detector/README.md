@@ -2,6 +2,52 @@
 
 Detect, capture, and analyze Blue Screen of Death (BSOD) events on Windows VMs running under KubeVirt / OpenShift Virtualization (RHOV).
 
+## Integration Status (Draft Pull Request #66)
+
+[Draft pull request #66](https://github.com/redhat-chai-bot/RedHatQE_OpenShift-LP-QE--Tools/pull/66) combines these
+component pull requests into one change against `feat/add-bsod-detector`:
+
+| Pull request | Included |
+|---|---|
+| #65 | `src/scripts/host/bridge--host-guest.py`, the guest-agent bridge that `bsod-watcher.sh` uses and through which preflight sends every guest call, including the crash-settings validation. |
+| #63 | `src/scripts/host/bsod-watcher.sh`, the passive crash watcher. |
+| #64 | `src/scripts/bsod-pipeline/bsod-runner.sh`, the pipeline entry point; the former crash-injector directory is removed. |
+| #57 | `src/data/crash-control.json`: `DedicatedDumpFile` must be absent; the page file is a `C:` entry of at least RAM + 257 MB. |
+| #8 | `src/scripts/guest/validate-crash-settings.ps1`, a read-only crash-settings check that replaces `configure-dumps.ps1`. |
+| #39 | `src/scripts/host/preflight-rhov.sh`: runs that check, accepts a plain evidence directory with a free-space floor, checks the `pods/portforward` permission and keeps the digest-pinned recovery image. It installs nothing on the guest: an unresponsive QEMU guest agent now stops the run instead of being installed. |
+| #38 | `src/scripts/host/reliability.py`: simplified artifact validators (PNG screenshots, PAGEDU64 dumps of at least 0x2000 bytes, KubeVirt ELF memory archives). The commands the scripts use are unchanged; the unused `progress-sequence` is removed. The evidence summary requires only what a run produces (`natural-rhov`: screenshot, memory, log, json and the offline extraction archive, checked without extracting it): no loose EVTX file, checksum manifest or stage result such as `events.json` or `parse-dump-header.json`. |
+| #36 | `src/scripts/host/collect-host-signals.sh`: simplified host-signal parser with the same options. |
+
+The legacy standalone watcher is removed: `bsod-watcher.sh` is the only watcher, and the tests that covered the old one
+now cover `bsod-watcher.sh` or were dropped where they asserted only legacy behaviour.
+
+**Narrowed scope:** only the read-only validation and preflight parts of #8 and #39 are included. Their option to
+download and stage a crash utility on the guest is left out, and nothing in this tool downloads, installs or stages one.
+
+**Passive only:** `bsod-runner.sh` only watches for a crash that happens on its own (`--mode watch` is optional and
+nothing is prompted for). Any other mode, positional arguments and the unsupported `BSOD_DET__CONFIRM_TARGET` and
+`BSOD_DET__GUEST_AGENT__BIN` settings are refused before any check or call. `preflight-rhov.sh` makes every guest call
+through the bridge with fixed read-only checks and refuses unknown options and `BSOD_DET__GUEST_AGENT__BIN`,
+`bsod-watcher.sh` refuses unknown options, and `reliability.py write-summary` refuses unknown modes.
+
+**Offline tests** (mocks and inert fixtures only; no cluster, VM or guest is contacted), from the repository root:
+`bash apps/bsod-detector/test/run-tests.sh` runs the Python unit tests and then every Bats suite, including
+`test-bsod-runner.bats` and `test-bsod-watcher.bats`. A single suite can be run directly, for example
+`bats apps/bsod-detector/test/test-rhov-reliability.bats`. The suites need bats-core, jq, python3 and a `grep` that supports `-P`.
+A separate offline pytest suite for the passive helpers in `reliability.py` (artifact validation, evidence summaries,
+capture decisions) runs with `bash apps/bsod-detector/test/Pytest/run-tests--pytest.sh`; see
+[`test/Pytest/README.md`](test/Pytest/README.md) for setup and selection.
+
+**Opt-in test fixture:** `fxtBSODdet` in `test/Pytest/fixtures/BSODdet.py` lets a pytest test run one passive watch with
+`bsod-runner.sh --mode watch` against one dedicated test VM. It starts the runner only when the test calls `Watch()` and
+`BSOD_DET__FXT__WATCH_TARGET` names exactly that `<namespace>/<vm>`, and adds no command, option or VM lifecycle action
+of its own; see [`test/Pytest/docs/guide--BSODdet.md`](test/Pytest/docs/guide--BSODdet.md). The offline pytest suite
+covers it with an inert process stand-in.
+
+**Proof of concept:** The BSOD detector watches for crashes; it does not initiate them. To learn how it validates
+artifacts and produces evidence summaries without crashing a VM, run the offline pytest suite documented in
+[the pytest README](test/Pytest/README.md).
+
 ---
 
 ## What the Pipeline Does
@@ -15,47 +61,51 @@ Detect, capture, and analyze Blue Screen of Death (BSOD) events on Windows VMs r
 
 ## Architecture
 
+The runner is started by an operator or CI job, or by the opt-in pytest fixture `fxtBSODdet`; the
+[fixture guide](test/Pytest/docs/guide--BSODdet.md#sequence) shows that sequence, including the bridge calls (read-only
+checks; preflight first uploads the validator and its data file).
+
 ```
 ┌────────────────────────────────────────────────────────────┐
-│               CI / Orchestration Host                       │
-│           trigger-bsod-intentional.sh                       │
+│               CI / Orchestration Host                      │
+│           bsod-pipeline/bsod-runner.sh                     │
 └────────┬───────────────────────────────────────────────────┘
          │
    ┌─────▼──────┐     ┌─────────────────┐     ┌────────────────────┐
-   │ preflight  │     │  watch-crash.sh │     │extract--guest-os-- │
+   │ preflight  │     │ bsod-watcher.sh │     │extract--guest-os-- │
    │ -rhov.sh   │──►  │  (background)   │──►  │crash-info.sh       │
    └─────┬──────┘     └────────┬────────┘     └──────────┬─────────┘
          │                     │                          │
    QGA ping             virtctl memory-dump          guestfs-ntfs pod
-   configure-dumps      VNC screenshot               guestfish NTFS mount
-   recovery-metadata    domain.xml / host-signals    tar stream → evidence dir
+   validate settings    VNC screenshot               guestfish NTFS mount
+   recovery-metadata    domain-bsod.xml/host-signals tar stream → evidence dir
 ```
 
 ---
 
 ## Evidence Directory Contents
 
-By default, each pipeline run writes under `/mnt/persistent-bsod-evidence/`; `BSOD_DET__EVIDENCE__DIR` can select another validated persistent evidence mount:
+By default, a run writes under `${HOME}/bsod-evidence/` (created when missing); `BSOD_DET__EVIDENCE__DIR` can select another existing evidence directory, which preflight checks for a persistent filesystem and free space. `src/scripts/bsod-pipeline/bsod-runner.sh` runs `bsod-watcher.sh`, which writes the watcher files below:
 
 | File | Typical Size | Phase | Produced by | Description |
 |---|---|---|---|---|
 | `recovery-metadata.json` | ~1.3 KB | Pre-BSOD | `preflight-rhov.sh` | VM name, namespace, PVC names, storage class, recovery image digest, armed epoch |
-| `watcher-ready` | 42 B | Pre-BSOD | `watch-crash.sh` | Arming marker — written when watcher begins polling |
-| `bsod-screenshot.png` | ~37 KB | At BSOD (VM frozen) | `watch-crash.sh` → `virtctl vnc screenshot` | VNC screenshot of the Windows blue screen |
-| `vm-memory.elf.tar.gz` | ~1.5 GB | At BSOD (VM frozen) | `watch-crash.sh` → `virtctl memory-dump get` + `virtctl vmexport download --format gzip` | **Primary memory artifact when capture succeeds.** KubeVirt exports physical RAM in ELF ET_CORE format independently of guest disk/pagefile state; API, PVC, export, or download failures are recorded and validated. Run `elf2dmp` offline to convert for WinDbg / Volatility |
-| `domain.xml` | ~14 KB | At BSOD (VM frozen) | `watch-crash.sh` → `virsh dumpxml` inside virt-launcher | Complete libvirt XML at crash time — CPU, memory, disks, devices. Richer than `oc get vmi -o yaml` |
-| `launcher-compute.log` | ~100–200 KB | At BSOD (VM frozen) | `watch-crash.sh` → `oc logs` on virt-launcher | Raw QEMU/KVM compute logs — split-lock traps, KVM internal errors, device events |
-| `host-signals.json` | ~1.3 KB | At BSOD (VM frozen) | `watch-crash.sh` → `collect-host-signals.sh` | Parsed from `launcher-compute.log` — split-lock count, KVM error count, Hyper-V feature states (tlbflush/ipi/vapic/spinlocks/synictimer), risk assessment |
-| `guest-fs--crash-info--<partition>.tgz` | varies | After VM stopped | `extract--guest-os--crash-info.sh` | Recursive source-to-destination mapping: raw pagefile.sys bytes stored as MEMORY.DMP plus EVTX files; no conversion, loose outputs or automatic unpacking |
-| `stage-errors.jsonl` | 0 B (success) | Throughout | `watch-crash.sh` | Watcher stage failures. Extraction does not append entries; native extraction output is inherited by the watcher log. |
-| `evidence-summary.json` | ~3 KB | End of pipeline | `watch-crash.sh` → `reliability.py write-summary` | Final pipeline verdict: `ok: true/false`, missing artifact types, invalid artifacts |
-| `watcher.log` | ~100–120 KB | Throughout | `watch-crash.sh` | Full timestamped execution trace of the entire pipeline |
+| `watcher-ready` | 42 B | Pre-BSOD | `bsod-watcher.sh` | Arming marker — written when watcher begins polling |
+| `bsod-screenshot.png` | ~37 KB | At BSOD (VM frozen) | `bsod-watcher.sh` → `virtctl vnc screenshot` | VNC screenshot of the Windows blue screen |
+| `vm-memory.elf.tar.gz` | ~1.5 GB | At BSOD (VM frozen) | `bsod-watcher.sh` → `virtctl memory-dump get` + `virtctl vmexport download --format gzip --port-forward` | **Primary memory artifact when capture succeeds.** KubeVirt exports physical RAM in ELF ET_CORE format independently of guest disk/pagefile state; API, PVC, export, or download failures are recorded and validated. Run `elf2dmp` offline to convert for WinDbg / Volatility |
+| `domain-bsod.xml` | ~14 KB | At BSOD (VM frozen) | `bsod-watcher.sh` → `virsh dumpxml` inside virt-launcher | Complete libvirt XML at crash time — CPU, memory, disks, devices. Richer than `oc get vmi -o yaml` |
+| `launcher-compute.log` | ~100–200 KB | At BSOD (VM frozen) | `bsod-watcher.sh` → `oc logs` on virt-launcher | Raw QEMU/KVM compute logs — split-lock traps, KVM internal errors, device events |
+| `host-signals.json` | ~1.3 KB | At BSOD (VM frozen) | `bsod-watcher.sh` → `collect-host-signals.sh` | Parsed from `launcher-compute.log` — split-lock count, KVM error count, Hyper-V feature states (tlbflush/ipi/vapic/spinlocks/synictimer), risk assessment |
+| `guest-fs--crash-info--<partition>.tgz` | varies | After VM stopped | `extract--guest-os--crash-info.sh` | Recursive source-to-destination mapping: raw pagefile.sys bytes stored as MEMORY.DMP plus EVTX files; no conversion, loose outputs or automatic unpacking. Required: the watcher and the evidence summary accept only a complete gzip tar with all three files (EVTX signatures checked), read without extracting it |
+| `stage-errors.jsonl` | 0 B (success) | Throughout | `bsod-watcher.sh` | Watcher stage failures. Extraction does not append entries; native extraction output is inherited by the watcher log. |
+| `evidence-summary.json` | ~3 KB | End of pipeline | `bsod-watcher.sh` → `reliability.py write-summary` | Final pipeline verdict: `ok: true/false`, missing artifact types, invalid artifacts |
+| `watcher.log` | ~100–120 KB | Throughout | `bsod-watcher.sh` | Full timestamped execution trace of the entire pipeline |
 
 **Timing overview**:
 ```
 Pre-BSOD     → recovery-metadata.json, watcher-ready
 At BSOD      → bsod-screenshot.png, vm-memory.elf.tar.gz (~5–10 min),
-               domain.xml, launcher-compute.log, host-signals.json
+               domain-bsod.xml, launcher-compute.log, host-signals.json
 After stop   → guest-fs--crash-info--<partition>.tgz (requested EVTX archive members),
                (no JSON/parser/checksum outputs)
 End          → stage-errors.jsonl, evidence-summary.json, watcher.log
@@ -65,7 +115,7 @@ End          → stage-errors.jsonl, evidence-summary.json, watcher.log
 
 ## Evidence Artifacts Deep Dive
 
-This section explains what each artifact contains and how to use it, with examples from a real pipeline run: `/mnt/persistent-bsod-evidence/20261013T070250Z-intentional-837674-22539`
+This section explains what each artifact contains and how to use it, with illustrative examples from one run directory: `${HOME}/bsod-evidence/20261013T070250Z-watch-837674-22539`
 
 ### Pre-Crash Configuration
 
@@ -75,7 +125,7 @@ This section explains what each artifact contains and how to use it, with exampl
 **Example fields**:
 ```json
 {
-  "runId": "20261013T070250Z-intentional-837674-22539",
+  "runId": "20261013T070250Z-watch-837674-22539",
   "namespace": "windows-bsod",
   "vm": "win2022-vm-hjoshi1",
   "launcherPod": "virt-launcher-win2022-vm-hjoshi1-vtfdn",
@@ -134,7 +184,7 @@ SHA256:  077051eba4d8a9f9d6ed8059dadd38e875c2ca2d151472bd701bbe0d82b8fd89
 ```bash
 tar -tzf vm-memory.elf.tar.gz
   # Output example:
-  # 20261013T070250Z-intentional-837674-22539/memory.dump
+  # 20261013T070250Z-watch-837674-22539/memory.dump
   # (ELF core file containing full 16GB physical RAM)
 ```
 
@@ -155,7 +205,7 @@ vol -f memory-windows.dmp windows.driverscan.DriverScan
 
 **Why this is primary**: KubeVirt captures RAM directly from QEMU, independent of Windows pagefile, BSOD staging, or reboot state. Capture still depends on the KubeVirt API, PVC, export, and download stages succeeding; failures are recorded and validated.
 
-#### `domain.xml` (14 KB — Libvirt domain definition)
+#### `domain-bsod.xml` (14 KB — Libvirt domain definition)
 **What it contains**: Complete QEMU/KVM configuration at crash time.
 
 **Key sections**:
@@ -196,9 +246,9 @@ vol -f memory-windows.dmp windows.driverscan.DriverScan
 **How to query**:
 ```bash
 # Extract specific fields
-grep -A5 "<cpu>" domain.xml  # CPU config
-grep "<driver" domain.xml     # Disk/device drivers
-grep "<emulator>" domain.xml  # QEMU version
+grep -A5 "<cpu>" domain-bsod.xml  # CPU config
+grep "<driver" domain-bsod.xml     # Disk/device drivers
+grep "<emulator>" domain-bsod.xml  # QEMU version
 ```
 
 #### `launcher-compute.log` (138 KB — Raw virt-launcher/QEMU logs)
@@ -272,18 +322,13 @@ grep -i "vcpu" launcher-compute.log         # vCPU state
 - **Event 6008 (Dirty shutdown)**: Ungraceful shutdown (triggered by AutoReboot=0)
 - **Event 7000-7009**: Driver load failures, service errors around crash
 
-**How to parse (offline)**:
+**How to analyze (offline)**:
 ```bash
-# Optional offline parsing (parser archived; lookup data remains in active src/data/)
 run_dir=/path/to/run
 archive=/path/to/guest-fs--crash-info--PARTITION.tgz
 mkdir -p "$run_dir/offline-guest-files"
 tar -xzf "$archive" -C "$run_dir/offline-guest-files"
-python3 apps/bsod-detector/archieve/src/scripts/host/extract-evtx.py \
-  --data-dir apps/bsod-detector/src/data \
-  "$run_dir"/offline-guest-files/Windows/System32/winevt/Logs/*.evtx
-
-# Or use Windows Event Viewer if analyzing on Windows
+# Open "$run_dir"/offline-guest-files/Windows/System32/winevt/Logs/System.evtx in Windows Event Viewer
 ```
 
 **What to look for in Event 1001**:
@@ -303,47 +348,26 @@ TimestampUTC: Exact crash time
 - **.NET Framework events** (if applicable): CLR faults
 
 **How to analyze**:
-The archived EVTX parser can analyze it offline; see the command above.
+Extract it with the commands above and open it in Windows Event Viewer.
 
-#### `parse-dump-header.json` (146 B)
-**Not generated by the current extractor.** Existing files are left untouched; the following is an example format, not an extraction output promise.
-**What it contains**: Stub for bugcheck code extraction (developer tool disabled in pipeline).
+#### `parse-dump-header.json` (legacy)
+**Not generated by the current extractor, and no longer required or interpreted by the evidence summary.** Runs from
+earlier versions may contain a stub bug-check result of that name; the extractor leaves it untouched, and the summary
+inventories and checksums it like any other JSON file without reading its `ok` field.
 
-**Example**:
-```json
-{
-  "ok": true,
-  "totalDumps": 0,
-  "dumps": [],
-  "warnings": [
-    "no on-disk dump available; primary artifact is vm-memory.elf.tar.gz"
-  ]
-}
-```
+#### `events.json` (legacy)
+**Not generated by the current extractor, and no longer required or interpreted by the evidence summary.** Runs from
+earlier versions may contain a stub `events.json`; the extractor leaves it untouched, and the summary inventories and
+checksums it like any other JSON file without reading its `ok` field.
 
-**Purpose**: Placeholder for offline `elf2dmp` analysis. Extract the raw ELF file from `vm-memory.elf.tar.gz`, convert it to Windows DMP, then run `parse-dump-header.sh` against the converted dump.
-
-#### `events.json` (162 B)
-**Not generated by the current extractor.** Existing files are left untouched; the following is an example format, not an extraction output promise.
-**What it contains**: Stub for EventLog parsing (developer tool disabled in pipeline).
-
-**Example**:
-```json
-{
-  "ok": true,
-  "note": "extract-evtx.py is a developer tool — run offline against guestFS_<partition>/Windows/System32/winevt/Logs/*.evtx",
-  "events": []
-}
-```
-
-**Purpose**: This former stub is no longer generated. An archived parser is available under `apps/bsod-detector/archieve/src/scripts/host/` for optional offline analysis.
+**Purpose**: No EVTX parser ships with the tool; open extracted `.evtx` files in Windows Event Viewer.
 
 ---
 
 ### Metadata and Validation
 
 #### `checksums.sha256` (915 B)
-**Not generated by the current extractor.** Existing manifests are left untouched; the example below applies only to separately obtained manifests, which may be stale after a rerun.
+**Not generated by the current extractor, and not required by the evidence summary**, which verifies a manifest only when one is present. Existing manifests are left untouched; the example below applies only to separately obtained manifests, which may be stale after a rerun.
 **What it contains**: SHA-256 manifest of all evidence files for integrity verification.
 
 **Example**:
@@ -356,7 +380,7 @@ The archived EVTX parser can analyze it offline; see the command above.
 
 **How to verify**:
 ```bash
-cd /mnt/persistent-bsod-evidence/20261013T070250Z-intentional-837674-22539
+cd "${HOME}/bsod-evidence/<run ID>"  # or the run directory under BSOD_DET__EVIDENCE__DIR
 sha256sum -c checksums.sha256  # Verify all files
 ```
 
@@ -430,10 +454,10 @@ The former `extraction.log` is no longer produced. Extraction now inherits stdou
 ```json
 {
   "ok": true,
-  "runId": "20261013T070250Z-intentional-837674-22539",
+  "runId": "20261013T070250Z-watch-837674-22539",
   "vm": "win2022-vm-hjoshi1",
   "namespace": "windows-bsod",
-  "mode": "intentional-rhov",
+  "mode": "natural-rhov",
   "artifacts": [
     { "type": "screenshot", "path": "bsod-screenshot.png", "size": 37842, "valid": true },
     { "type": "memory", "path": "vm-memory.elf.tar.gz", "size": 824374006, "valid": true },
@@ -512,15 +536,12 @@ jq '.invalidArtifacts' ...               # [] = all files structurally valid
    vol -f memory-windows.dmp windows.crashinfo.CrashInfo
    ```
 
-6. **Parse Windows event logs** (offline):
+6. **Extract Windows event logs** (offline), then open the `.evtx` files in Windows Event Viewer:
    ```bash
    run_dir=/path/to/run
    archive=/path/to/guest-fs--crash-info--PARTITION.tgz
    mkdir -p "$run_dir/offline-guest-files"
    tar -xzf "$archive" -C "$run_dir/offline-guest-files"
-   python3 apps/bsod-detector/archieve/src/scripts/host/extract-evtx.py \
-     --data-dir apps/bsod-detector/src/data \
-     "$run_dir"/offline-guest-files/Windows/System32/winevt/Logs/*.evtx
    ```
 
 ---
@@ -661,15 +682,17 @@ This section documents what we tested for extracting forensic artifacts and why 
 
 ## Offline EventLog Extraction (guestfs-ntfs Pod)
 
-The `.evtx` files are extracted from the stopped VM's NTFS disk into `guest-fs--crash-info--<partition>.tgz` using a guestfish pod — **no SSH or Windows reboot required**. No loose EVTX files are retained or automatically unpacked. Validator adaptation is deferred: the separate watcher summary still requires loose EVTX and can return nonzero even when the archive contains both logs; the extractor summary call remains commented out. Earlier loose-file sample outputs and offline parser globs below require separately unpacked files; the active extractor does not perform that step.
+The `.evtx` files are extracted from the stopped VM's NTFS disk into `guest-fs--crash-info--<partition>.tgz` using a guestfish pod — **no SSH or Windows reboot required**. No loose EVTX files are retained or automatically unpacked. Validator adaptation is deferred: the separate watcher summary still requires loose EVTX and can return nonzero even when the archive contains both logs; the extractor summary call remains commented out. Earlier loose-file sample outputs above require separately unpacked files; the active extractor does not perform that step.
 
 ### How it works
 
 ```
 Stop VM (virtctl stop)
     ↓
-Create guest-fs--ntfs--<epoch>-<pid> helper (BSOD_DET__GUEST_FS__CTR_IMG, force_kvm backend)
-PVC attached as block device → /dev/vda inside pod
+Reject a pre-existing libguestfs-tools-<pvc> Pod (never adopted or deleted)
+virtctl guestfs --vm <vm> --image <image> <pvc> as a coprocess with owned stdin
+oc wait --for=create (60s), then --for=condition=Ready (180s)
+Block PVC attached as /dev/vda inside the libguestfs container
     ↓
 Readonly guestfish Windows probe per NTFS partition
 Independent file sessions: helper mkdir -p, guestfish -ra /dev/vda
@@ -678,7 +701,7 @@ Independent file sessions: helper mkdir -p, guestfish -ra /dev/vda
 Helper test -d /tmp/bsod--guest-files--<epoch>/
 Helper tar zc -C <directory>/ ./ → guest-fs--crash-info--<partition>.tgz on runner
     ↓
-Delete pod, cleanup
+Close virtctl stdin, reap virtctl, delete the Pod if virtctl ran when cleanup began
 ```
 
 **One guestfish session** = one QEMU startup for all target files. Multiple separate sessions caused pod OOM on the second file transfer.
@@ -708,7 +731,19 @@ capabilities:
   drop: ["ALL"]
 ```
 
-`force_kvm` requires a schedulable `devices.kubevirt.io/kvm` device (request and limit `"1"`). The helper's initial resource budget requests 512Mi memory and 500m CPU, with limits of 2Gi memory and 2000m CPU; it sets no node selector or fsGroup. This is not measured resource adequacy. Availability of KVM and admission of this Pod must be validated in the target environment; offline rendering tests do not prove runtime scheduling or guestfish success.
+virtctl owns the helper Pod spec (upstream `pkg/virtctl/guestfs`): the security context above, one
+`devices.kubevirt.io/kvm` limit, no CPU or memory budget, no `force_kvm` setting and pull policy `IfNotPresent`.
+It mounts the PVC read-write and keeps the default service-account token; guestfish sessions stay read-only.
+`--vm` (virtctl v1.6.0+) copies the VM's tolerations, affinity, node selector and template labels.
+`oc wait --for=create` needs an oc client built on kubectl 1.31 or later (OpenShift 4.18+). virtctl
+refuses a PVC used by any other Pod, in any phase. Unset or empty `BSOD_DET__GUEST_FS__CTR_IMG` uses the pinned
+default:
+
+```
+quay.io/kubevirt/libguestfs-tools:20261112_5c3989e66e
+```
+
+Lifecycle tests mock virtctl and oc; they do not prove scheduling, KVM availability or guestfish success.
 
 ---
 
@@ -717,14 +752,16 @@ capabilities:
 ```bash
 export BSOD_DET__VM__NAME=<your-vm-name>
 export BSOD_DET__NAMESPACE=<your-namespace>
-export BSOD_DET__CONFIRM_TARGET=<your-vm-name>
-export BSOD_DET__RECOVERY__IMAGE="quay.io/konveyor/oadp-vmfr-access:latest@sha256:<digest>"
+# Optional: a digest-pinned recovery image. When unset or empty, the runner resolves
+# quay.io/konveyor/oadp-vmfr-access:latest to its current digest once per run (needs skopeo).
+# export BSOD_DET__RECOVERY__IMAGE="quay.io/konveyor/oadp-vmfr-access:latest@sha256:<digest>"
 
-# Get current digest:
-# skopeo inspect docker://quay.io/konveyor/oadp-vmfr-access:latest | jq -r '.Digest'
-
-bash src/scripts/crash-injector/trigger-bsod-intentional.sh 0x01
+# Passive: waits up to BSOD_DET__ARMED__TIMEOUT seconds (default 3600) for a crash that happens on its own.
+bash src/scripts/bsod-pipeline/bsod-runner.sh --mode watch
 ```
+
+See [`src/scripts/bsod-pipeline/README.md`](src/scripts/bsod-pipeline/README.md) for all options. To create a disposable
+test VM from templates, see [`src/spec/README.md`](src/spec/README.md).
 
 Check result:
 ```bash
@@ -739,45 +776,42 @@ tail -30 $run/watcher.log
 ## Architecture
 
 ```
-trigger-bsod-intentional.sh
+bsod-pipeline/bsod-runner.sh [--mode watch]
   │
-  ├── Phase 1a: Pre-cleanup — delete stale DVs/PVCs from previous failed runs
-  ├── Phase 1b: Validate notmyfaultc64.exe binary exists on host
-  ├── Phase 2:  preflight-rhov.sh
+  ├── Arguments, unsupported settings, names, explicit image digest and evidence mount checked before any cluster call
+  ├── Default recovery image: quay.io/konveyor/oadp-vmfr-access:latest resolved once to its digest (skopeo); no fallback
+  ├── preflight-rhov.sh
   │               ├── Auto-create memory-dump PVC if missing
   │               ├── Auto-create evidence PVC if missing
-  │               ├── QGA ping (5 retries)
-  │               ├── Crash dump registry validation (rebootRequired=false)
+  │               ├── QGA ping (5 retries) via bridge--host-guest.py
+  │               ├── Read-only crash-settings check (validate-crash-settings.ps1) via bridge--host-guest.py
+  │               ├── Read-only guest path check and pre-crash dump inventory via bridge--host-guest.py
   │               └── Write recovery-metadata.json
-  ├── Phase 2b: Add pvpanic device via QMP + pre-capture domain.xml + vmi-spec.json
-  ├── Phase 2c: Upload notmyfaultc64.exe to VM via QGA
-  ├── Phase 3:  Guest cleanup — remove stale MEMORY.DMP and Minidump files
-  ├── Phase 4:  watch-crash.sh (background)
-  │               ├── Poll QGA every 5s → BSOD detected
-  │               ├── Capture domain-bsod.xml at crash moment (always overwrites)
-  │               ├── CaptureMemory → vm-memory.elf.tar.gz (progress-monitored)
-  │               ├── CaptureScreenshot, CaptureHostSignals
-  │               ├── WaitDumpMonitor (disk write quiescence)
-  │               ├── StopVM
+  ├── Best-effort pvpanic hot-add + on_crash=preserve; pre-bsod-domain.xml + vmi-spec.json
+  ├── host/bsod-watcher.sh --metadata recovery-metadata.json (background)
+  │               ├── Arm: ping via bridge--host-guest.py, Panicked event watch, publish watcher-ready
+  │               ├── Ping every 5s → crash decision (reliability.py)
+  │               ├── Capture domain-bsod.xml, screenshot, vm-memory.elf.tar.gz, host signals
+  │               ├── Dump progress monitor (disk write quiescence)
+  │               ├── Stop the VM (never restarted)
   │               ├── extract--guest-os--crash-info.sh (metadata-only offline NTFS archive)
-  │               └── RestartVM → evidence-summary.json
-  ├── Phase 5:  Wait for watcher readiness
-  ├── Phase 6:  Inject BSOD via notmyfaultc64.exe /crash <type>
-  └── Phase 7:  Delete memory-dump and evidence PVCs (auto-recreated on next run)
+  │               └── evidence-summary.json
+  ├── Wait for watcher readiness (this run's ID in watcher-ready); nothing is injected
+  └── Require watcher exit 0, an ok evidence-summary.json for this run and a Stopped VM
 ```
 
 ---
 
 ## Evidence Artifacts
 
-The pipeline attempts to write the following artifacts under a timestamped directory in `/mnt/persistent-bsod-evidence/`:
+The pipeline attempts to write the following artifacts under a timestamped directory in the evidence directory (by default `${HOME}/bsod-evidence/`):
 
 | File | Size | Phase | Description |
 |---|---|---|---|
 | `recovery-metadata.json` | ~1.2 KB | Pre-BSOD | VM name, namespace, PVC names, storage class, recovery image digest, armed epoch |
 | `watcher-ready` | 42 B | Pre-BSOD | Arming marker — written when watcher begins polling |
 | `vmi-spec.json` | ~13 KB | Pre-BSOD | KubeVirt VMI spec via `oc get vmi -o json` — available even when virt-launcher pod is Failed |
-| `domain.xml` | ~13 KB | Pre-BSOD | Pre-crash domain XML backup captured before injection |
+| `pre-bsod-domain.xml` | ~13 KB | Pre-BSOD | Pre-crash domain XML copy written by `bsod-runner.sh` before arming (removed again if the copy fails) |
 | `bsod-screenshot.png` | ~16 KB | At BSOD | VNC screenshot of the Windows blue screen |
 | `vm-memory.elf.tar.gz` | 1.5–2.5 GB | At BSOD | **Primary dump artifact.** Full physical RAM in ELF ET_CORE format via KubeVirt. Capture is independent of Windows pagefile state but can fail at the API, PVC, export or download stages |
 | `domain-bsod.xml` | ~13 KB | At BSOD | Libvirt domain XML captured at crash detection time (state=crashed/paused) |
@@ -804,7 +838,7 @@ No actual MEMORY.DMP/DedicatedDump.sys/Minidump extraction or dump conversion is
 
 ## Offline Analysis (Developer Tools)
 
-These are **not called by the pipeline** — run manually on captured artifacts. The EVTX parser is archived; it is not shipped in the active script tree.
+These are **not called by the pipeline** — run manually on captured artifacts. The offline EVTX parser has been removed; open extracted `.evtx` files in Windows Event Viewer.
 
 ```bash
 # Convert ELF → Windows DMP for WinDbg / Volatility
@@ -815,58 +849,58 @@ elf2dmp [inner-elf-file] memory-windows.dmp
 vol -f memory-windows.dmp windows.info.Info
 vol -f memory-windows.dmp windows.crashinfo.CrashInfo
 vol -f memory-windows.dmp windows.driverscan.DriverScan
-
-# Parse Windows EventLogs → JSON (crash detection)
-pip install python-evtx
-run_dir=/path/to/run
-archive=/path/to/guest-fs--crash-info--PARTITION.tgz
-mkdir -p "$run_dir/offline-guest-files"
-tar -xzf "$archive" -C "$run_dir/offline-guest-files"
-python3 apps/bsod-detector/archieve/src/scripts/host/extract-evtx.py \
-  --data-dir apps/bsod-detector/src/data \
-  "$run_dir"/offline-guest-files/Windows/System32/winevt/Logs/*.evtx
 ```
 
 ---
 
 ## Golden Image Setup
 
-Run these scripts inside the VM **before sealing the image**. One reboot required.
+Run `configure--OS.ps1` inside the VM, in an elevated PowerShell session, **before sealing the image**. It sets the
+crash-dump registry values and a fixed page file of RAM + 257 MB and removes `DedicatedDumpFile`; when it reports
+`needReboot`, restart Windows and run it again without `-task` to verify.
 
 ```powershell
-# Step 1: Pre-reboot setup (run as Administrator — auto-reboots at end)
-# Installs: QGA, viostor, vioscsi, pvpanic drivers from virtio-win ISO
-# Configures: recovery disable, crash dump registry,
-#             DedicatedDump.sys (RAM + 1MB), pagefile.sys (4GB)
-.\src\scripts\guest\golden-image-pre-reboot.ps1
+# Crash-dump registry values and page file only (also the verification run after a restart)
+.\src\scripts\guest\configure--OS.ps1
 
-# Step 2: Post-reboot verification (run as Administrator)
-# Verifies 9 checks — all must pass before sealing
-.\src\scripts\guest\golden-image-post-reboot.ps1
+# Also install the VirtIO storage drivers (0x01) and the QEMU Guest Agent (0x02)
+.\src\scripts\guest\configure--OS.ps1 -task 0x03
 ```
+
+Preflight never changes these settings: it runs the read-only `validate-crash-settings.ps1` and stops when they do not
+match `src/data/crash-control.json`. A `watch`-mode preflight runs it under the image's own PowerShell execution policy,
+without an override, so that policy must allow the uploaded script. See [`src/scripts/guest/README.md`](src/scripts/guest/README.md).
+
+```text
 apps/bsod-detector/
 ├── README.md (this file)
 ├── src/
 │   ├── scripts/
-│   │   ├── crash-injector/
+│   │   ├── bsod-pipeline/
 │   │   │   ├── README.md
-│   │   │   └── trigger-bsod-intentional.sh    # Pipeline entry point
+│   │   │   └── bsod-runner.sh                 # Pipeline entry point
 │   │   ├── host/
 │   │   │   ├── README.md
-│   │   │   ├── watch-crash.sh                 # BSOD detection + memory capture
+│   │   │   ├── bsod-watcher.sh                # Watcher run by bsod-runner.sh
+│   │   │   ├── bridge--host-guest.py          # QGA bridge used by bsod-watcher.sh and preflight-rhov.sh
 │   │   │   ├── preflight-rhov.sh              # Pre-run validation
 │   │   │   ├── extract--guest-os--crash-info.sh       # Offline NTFS extraction
-│   │   │   ├── guest-agent.py                 # QGA PowerShell tunnel
-│   │   │   ├── parse-dump-header.sh           # Bugcheck code extraction
 │   │   │   ├── reliability.py                 # Artifact validation + summary
 │   │   │   └── collect-host-signals.sh        # KVM/Hyper-V signal parser
 │   │   └── guest/
 │   │       ├── README.md
-│   │       ├── configure-dumps.ps1            # Windows crash dump config
+│   │       ├── configure--OS.ps1              # Golden-image crash settings and page file (run by hand)
+│   │       └── validate-crash-settings.ps1    # Read-only check run by preflight-rhov.sh
+│   ├── spec/
+│   │   ├── README.md                          # Applying the templates (envsubst, order, S3 Secret, startup)
+│   │   ├── namespace.yaml                     # Namespace with Pod Security labels
+│   │   ├── source-dv.yaml                     # Golden image import from S3 (CDI DataVolume)
+│   │   ├── dv.yaml                            # VM root disk: CSI clone of the source (CDI DataVolume)
+│   │   └── vm-spec.yaml                       # Disposable test VM (KubeVirt VirtualMachine, runStrategy Manual)
 │   └── data/
 │       ├── crash-control.json                 # CrashControl registry values
 │       ├── bugcheck-codes.json                # Windows bugcheck code database
-│       ├── event-sources.json                 # EventLog source definitions for archived parser
+│       ├── event-sources.json                 # EventLog source definitions (reference data)
 │       └── host-signals.json                  # Host signal definitions
 └── test/
     └── ...                                    # Unit tests
@@ -882,12 +916,14 @@ apps/bsod-detector/
 |---|---|---|---|
 | `BSOD_DET__VM__NAME` | **Yes** | — | Target VM name — no default |
 | `BSOD_DET__NAMESPACE` | **Yes** | — | Kubernetes namespace — no default |
-| `BSOD_DET__CONFIRM_TARGET` | **Yes** | — | Must equal `BSOD_DET__VM__NAME` — authorization guard against wrong-VM crashes |
-| `BSOD_DET__EVIDENCE__DIR` | No | `/mnt/persistent-bsod-evidence` | Evidence storage root |
+| `BSOD_DET__ARMED__TIMEOUT` | No | `3600` (also when empty; never prompted for) | Watcher deadline in seconds; `bsod-runner.sh` passes it to the watcher as `BSOD_DET__TIMEOUT__ARMED` |
+| `BSOD_DET__EVIDENCE__DIR` | No | `${HOME}/bsod-evidence` (created when missing, absolute `HOME` required) | Evidence storage root; an explicit value must already exist |
+| `BSOD_DET__EVIDENCE__MIN_FREE_GIB` | No | `20` | Free space preflight requires on the filesystem that contains the evidence directory (0 disables) |
 | `BSOD_DET__SNAPSHOT__CLASS` | No | — | Storage snapshot class |
 | `BSOD_DET__MEMORY__DUMP_PVC` | No | — | Memory dump PVC name |
-| `BSOD_DET__COMMAND__TIMEOUT` | No | `30` | Command timeout (seconds) |
 | `BSOD_DET__READY__TIMEOUT` | No | `300` | Watcher readiness timeout |
-| `BSOD_DET__PREFLIGHT__TIMEOUT` | No | `300` | Positive-integer validation only; trigger currently uses a fixed 1800s preflight timeout |
-| `BSOD_DET__GUEST_FS__CTR_IMG` | No | `quay.io/konveyor/oadp-vmfr-access:latest` | guestfs helper image; unset or empty uses the default, with no legacy environment fallback |
-| `BSOD_RECOVERY_IMAGE` | No | — | Digest-pinned recovery image |
+| `BSOD_DET__TIMEOUT__RECOVERY` | No | `3600` | Seconds the watcher allows the offline extraction; a timeout is recorded as a `recovery` stage error and fails the run |
+| `BSOD_DET__PREFLIGHT__TIMEOUT` | No | `1800` | Timeout of the whole preflight run in `bsod-runner.sh`; a watcher that runs preflight itself defaults to `300` |
+| `BSOD_DET__GUEST_FS__CTR_IMG` | No | Pinned nightly tag | `virtctl guestfs` image; no legacy fallback |
+| `BSOD_DET__RECOVERY__IMAGE` | No | Unset or empty: `quay.io/konveyor/oadp-vmfr-access:latest` resolved to its digest once per run | Digest-pinned recovery image, used as given without a lookup |
+| `BSOD_DET__RECOVERY__RESOLVE_TIMEOUT` | No | `60` | Seconds `bsod-runner.sh` allows the default recovery image lookup |
